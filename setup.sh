@@ -22,7 +22,8 @@ die()  { printf '  \033[31m✗\033[0m %s\n' "$*" >&2; exit 1; }
 TMPS=""
 cleanup() { local f; for f in $TMPS; do rm -f "$f"; done; }
 trap cleanup EXIT
-newtmp() { local f; f="$(mktemp)"; TMPS="$TMPS $f"; printf '%s' "$f"; }
+NEWTMP=""
+newtmp() { NEWTMP="$(mktemp)"; TMPS="$TMPS $NEWTMP"; }  # sets NEWTMP (not run in a subshell, so cleanup sees it)
 
 set_dirs() {
   CLAUDE_DIR="${1:-$HOME/.claude}"
@@ -36,6 +37,8 @@ set_dirs "${CLAUDE_CONFIG_DIR:-}"
 sq()      { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
 fish_sq() { printf "'%s'" "$(printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e "s/'/\\\\'/g")"; }
 
+dq() { printf '%s' "$1" | sed -e 's/[\\"$`]/\\&/g'; }  # for use inside double quotes
+
 shell_name() { local s="${SHELL:-}"; s="${s##*/}"; printf '%s' "${s#-}"; }
 
 # ---- marker blocks in rc files
@@ -43,10 +46,9 @@ shell_name() { local s="${SHELL:-}"; s="${s##*/}"; printf '%s' "${s#-}"; }
 block_state() {
   [ -f "$1" ] || { echo none; return 0; }
   awk -v b="$2" -v e="$3" '
-    index($0, b) { bs++ }  index($0, e) { es++ }
     $0 == b { eb++; if (!bl) bl = NR }  $0 == e { ee++; if (!el) el = NR }
-    END { if (!bs && !es) print "none";
-          else if (bs == 1 && es == 1 && eb == 1 && ee == 1 && bl < el) print "ok";
+    END { if (!eb && !ee) print "none";
+          else if (eb == 1 && ee == 1 && bl < el) print "ok";
           else print "broken" }' "$1"
 }
 
@@ -73,8 +75,8 @@ plan_shell() {
           for f in "$HOME/.bash_profile" "$HOME/.bash_login" "$HOME/.profile"; do
             if [ -e "$f" ]; then LOGIN="$f"; break; fi
           done
-          if [ -z "$LOGIN" ] && [ "$(uname)" = Darwin ]; then LOGIN="$HOME/.bash_profile"; fi
-          if [ -n "$LOGIN" ] && [ -f "$LOGIN" ] && grep -q 'bashrc' "$LOGIN" \
+          if [ -z "$LOGIN" ]; then LOGIN="$HOME/.bash_profile"; fi
+          if [ -n "$LOGIN" ] && [ -f "$LOGIN" ] && grep -v '^[[:space:]]*#' "$LOGIN" | grep -q 'bashrc' \
              && [ "$(block_state "$LOGIN" "$BEGIN2" "$END2")" = none ]; then LOGIN=""; fi ;;
     fish) RC="${XDG_CONFIG_HOME:-$HOME/.config}/fish/config.fish"; KIND=fish ;;
     *)    RC=""; KIND="" ;;
@@ -142,7 +144,7 @@ login_block_text() {
 foreign_function() {
   local sh out pid wd text
   sh="$(command -v "$(shell_name)" 2>/dev/null)" || return 1
-  out="$(newtmp)"
+  newtmp; out="$NEWTMP"
   "$sh" -i -c 'typeset -f claude' </dev/null >"$out" 2>/dev/null &
   pid=$!
   ( sleep 5; kill "$pid" 2>/dev/null ) >/dev/null 2>&1 &
@@ -158,7 +160,7 @@ backup_once() { if [ -f "$1" ] && [ ! -e "$1.claude-sessions.bak" ]; then cp -p 
 # put_block FILE BEGIN END TEXT_FUNCTION : add or refresh our block, touching nothing else
 put_block() {
   local rc="$1" b="$2" e="$3" fn="$4" new
-  new="$(newtmp)"
+  newtmp; new="$NEWTMP"
   if [ -f "$rc" ]; then
     if [ "$(block_state "$rc" "$b" "$e")" = ok ]; then without_block "$rc" "$b" "$e" > "$new"; else cat "$rc" > "$new"; fi
   fi
@@ -180,11 +182,13 @@ take_block() {
     broken) return 2 ;;
   esac
   [ -w "$rc" ] || return 3
-  new="$(newtmp)"
+  newtmp; new="$NEWTMP"
   without_block "$rc" "$2" "$3" > "$new"
-  backup_once "$rc"
   cat "$new" > "$rc"
   say "Removed our shell lines from $rc"
+  # the copy made at install time is no longer needed when the file is back to what it was
+  if [ -f "$rc.claude-sessions.bak" ] && cmp -s "$rc" "$rc.claude-sessions.bak"; then rm -f "$rc.claude-sessions.bak"; fi
+  [ -s "$rc" ] || rm -f "$rc"  # nothing left: we created it, or it only held our lines
   return 0
 }
 
@@ -208,14 +212,12 @@ uninstall() {
         *) warn "$f is not writable. Left it unchanged."; bad=1 ;;
       esac
     done
-    case "$(basename "$f")" in .bash_profile|.bash_login) [ -s "$f" ] || { rm -f "$f"; say "Removed empty $f"; } ;; esac
   done
   if grep -qF "$MARK" "$COMMAND_FILE" 2>/dev/null; then rm -f "$COMMAND_FILE"; say "Removed /session"; fi
   if grep -qF "$MARK" "$BIN" 2>/dev/null; then rm -f "$BIN"; say "Removed $BIN"; fi
   rm -f "$APP_DIR/sessions_tui.py" "$APP_DIR/cache.json" "$APP_DIR/state.json"
-  rmdir "$(dirname "$COMMAND_FILE")" 2>/dev/null || true
   rm -rf "$APP_DIR/__pycache__"
-  rmdir "$APP_DIR" 2>/dev/null || true
+  rmdir "$APP_DIR" "$(dirname "$COMMAND_FILE")" "$BIN_DIR" "$HOME/.local" "$CLAUDE_DIR" 2>/dev/null || true
   if [ "$bad" = 1 ]; then die "Some files could not be cleaned (see above). Your Claude sessions were not touched."; fi
   say "Uninstalled. Your Claude sessions were not touched."
 }
@@ -243,6 +245,8 @@ install() {
     die "$BIN already exists and is not ours. Move it away and run setup again. Nothing was changed."
   fi
   if [ -d "$BIN" ]; then die "$BIN is a folder. Nothing was changed."; fi
+  if [ -e "$BIN" ] && [ ! -w "$BIN" ]; then die "$BIN is not writable. Nothing was changed."; fi
+  if [ -e "$APP_DIR/sessions_tui.py" ] && [ ! -w "$APP_DIR/sessions_tui.py" ]; then die "$APP_DIR/sessions_tui.py is not writable. Nothing was changed."; fi
   for d in "$APP_DIR" "$BIN_DIR" "$(dirname "$COMMAND_FILE")"; do
     p="$d"; while [ ! -e "$p" ] && [ "$p" != / ]; do p="$(dirname "$p")"; done
     [ -d "$p" ] && [ -w "$p" ] || die "Cannot create or write $d. Nothing was changed."
@@ -260,7 +264,7 @@ install() {
       can_write "$LOGIN" || die "$LOGIN cannot be written to. Nothing was changed."
     fi
     # a claude function of your own: leave it alone
-    local rest; rest="$(newtmp)"
+    local rest; newtmp; rest="$NEWTMP"
     if [ -f "$RC" ]; then
       if [ "$st" = ok ]; then without_block "$RC" "$BEGIN" "$END" > "$rest"; else cat "$RC" > "$rest"; fi
     fi
@@ -278,7 +282,7 @@ install() {
   if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "$(dirname "${BASH_SOURCE[0]}")/sessions_tui.py" ]; then
     src="$(dirname "${BASH_SOURCE[0]}")/sessions_tui.py"
   fi
-  tmp="$(newtmp)"
+  newtmp; tmp="$NEWTMP"
   if [ -n "$src" ]; then cp "$src" "$tmp"; else curl -fsSL "$REPO_RAW/sessions_tui.py" -o "$tmp" || die "Download failed. Nothing was changed."; fi
   "$py" "$tmp" --version >/dev/null || die "The dashboard file did not run. Nothing was changed."
 
@@ -289,7 +293,7 @@ install() {
   say "Dashboard: $APP_DIR/sessions_tui.py"
 
   printf -v q_py '%q' "$py"; printf -v q_app '%q' "$APP_DIR/sessions_tui.py"
-  tmp="$(newtmp)"
+  newtmp; tmp="$NEWTMP"
   {
     printf '#!/usr/bin/env bash\n# %s\n' "$MARK"
     if [ -n "${CLAUDE_CONFIG_DIR:-}" ]; then
@@ -309,10 +313,10 @@ install() {
 ---
 description: Open the session dashboard in a new terminal
 disable-model-invocation: true
-allowed-tools: Bash("$BIN" --launch)
+allowed-tools: Bash("$(dq "$BIN")" --launch)
 ---
 <!-- $MARK -->
-!\`"$BIN" --launch\`
+!\`"$(dq "$BIN")" --launch\`
 
 Repeat the line above to the user and stop. Do not use any tools.
 CMD

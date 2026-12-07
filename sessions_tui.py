@@ -97,10 +97,10 @@ def detect_light():
 
 HELP = """
   Navigation      ↑/↓ j/k   PgUp/PgDn   g/G top/bottom
-  Open            Enter     resume in a new terminal (cmux, tmux, Ghostty, iTerm, ...)
+  Open            Enter     resume in a new terminal
                   o         resume here, in this terminal (closes dashboard)
                   f         fork session into a new terminal
-                  n         new Claude session in this session's folder
+                  n         new Claude session in this folder
   Manage          r         rename
                   d         delete selected (or all marked)
                   space     mark / unmark      a  mark all shown
@@ -111,7 +111,7 @@ HELP = """
                   c         copy resume command to clipboard
   Filter          /         search (live)      Esc  clear search
                   p         cycle project      s    cycle sort
-                  R         full re-read from disk (list auto-refreshes every 2s)
+                  R         full re-read (auto-refreshes every 2s)
                   Esc / q   quit (Esc clears search first)
 """
 
@@ -177,17 +177,23 @@ def fmt_age(ts):
         return f"{int(d // 3600)}h"
     if d < 86400 * 30:
         return f"{int(d // 86400)}d"
-    return datetime.fromtimestamp(ts).strftime("%b%d")
+    try:
+        return datetime.fromtimestamp(ts).strftime("%b%d")
+    except (ValueError, OverflowError, OSError):
+        return "-"
 
 
 def fmt_dt(ts):
-    return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M") if ts else "-"
+    try:
+        return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M") if ts else "-"
+    except (ValueError, OverflowError, OSError):
+        return "-"
 
 
 def iso_ts(s):
     try:
         return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
-    except Exception:
+    except (ValueError, OverflowError, OSError, AttributeError):
         return None
 
 
@@ -335,7 +341,7 @@ def transcript(path):
                 t = text_of(msg.get("content"))
                 if is_real_prompt(t):
                     stamp = (sstr(d.get("timestamp")) or "")[:16].replace("T", " ")
-                    out.append(f"\n## You  ({stamp})\n\n{t.strip()}\n")
+                    out.append(f"\n## You{f'  ({stamp})' if stamp else ''}\n\n{t.strip()}\n")
             elif ty == "assistant":
                 content = msg.get("content")
                 if isinstance(content, str):
@@ -386,6 +392,12 @@ def crc_at(f, start, n):
     return zlib.crc32(f.read(n))
 
 
+def info_ok(i):
+    return (all(i.get(k) is None or isinstance(i.get(k), str)
+                for k in ("cwd", "branch", "ai_title", "custom_title", "first", "version", "id", "path", "folder"))
+            and all(isinstance(x, str) for x in i["recent"]) and (i.get("created") is None or isinstance(i["created"], (int, float))))
+
+
 def cache_entry_ok(c):
     return (isinstance(c, dict) and isinstance(c.get("mtime"), (int, float)) and isinstance(c.get("size"), int)
             and isinstance(c.get("off"), int) and isinstance(c.get("info"), dict)
@@ -393,14 +405,15 @@ def cache_entry_ok(c):
             and isinstance(c.get("tail"), int) and isinstance(c.get("ino"), int)
             and 0 <= c["off"] <= c["size"] and isinstance(c["info"].get("recent"), list)
             and isinstance(c["info"].get("prompts"), int) and "has_msg" in c["info"]
-            and isinstance(c["shown"].get("recent"), list))
+            and isinstance(c["shown"].get("recent"), list) and isinstance(c["shown"].get("prompts"), int)
+            and info_ok(c["info"]) and info_ok(c["shown"]))
 
 
 def session_files():
     """UUID-named .jsonl files directly inside each project folder. Unreadable folders are skipped."""
     found = []
     try:
-        projects = sorted(e.path for e in os.scandir(PROJECTS) if e.is_dir())
+        projects = sorted(e.path for e in os.scandir(PROJECTS) if e.is_dir(follow_symlinks=False))
     except OSError:
         return found
     for d in projects:
@@ -601,7 +614,7 @@ def open_in(name, cmd, cwd, title):
     if name == "cmux":
         subprocess.run([cmux_bin(), "new-workspace", "--name", title, "--cwd", cwd,
                         "--command", cmd, "--focus", "true"],
-                       check=True, capture_output=True, timeout=4, stdin=subprocess.DEVNULL)
+                       check=True, capture_output=True, timeout=1.5, stdin=subprocess.DEVNULL)
         return
     script = write_launcher(cmd, cwd)
     try:
@@ -808,6 +821,9 @@ class App:
         self.status = ""
         self.status_bad = False
         self.exec_after = None
+        self.last_key = 0.0   # when the previous key arrived
+        self.fast = False     # the current key came right after another one (typed-ahead or pasted)
+        self.unsaved = None   # pins that could not be written to disk
         enc = (getattr(scr, "encoding", None) or "ascii").lower().replace("_", "-")
         self.enc = None if enc in ("utf-8", "utf8") else enc  # None: the terminal takes any text
 
@@ -911,7 +927,7 @@ class App:
             self.sessions = scan(None if quiet else progress, force)
         except Exception as e:  # keep showing the last list
             self.say(f"Refresh failed: {clean(e) or type(e).__name__}", True)
-        self.state = load_state()
+        self.state = self.unsaved or load_state()
         self.marked &= {s["path"] for s in self.sessions}
         self.refilter(keep=cur["path"] if cur else None)
 
@@ -961,15 +977,18 @@ class App:
         total = sum(s["size"] for s in self.sessions)
         count = (f"{len(self.view)} of {len(self.sessions)}" if len(self.view) != len(self.sessions)
                  else f"{len(self.sessions)} sessions")
-        self.puts(0, 1, [("◆ ", C["accent"] | curses.A_BOLD), ("Claude Sessions", C["text"] | curses.A_BOLD),
-                         ("   " + count + " · " + fmt_size(total) + " · auto-refresh", C["muted"])])
+        left = ("   " + count + " · " + fmt_size(total) + " · auto-refresh", C["muted"])
         right = []
         if self.query:
             right += [("search ", C["muted"]), (self.query, C["accent"] | curses.A_BOLD), ("   ", 0)]
         right += [("sort ", C["muted"]), (SORTS[self.sort], C["text"] | curses.A_BOLD), ("   ", 0),
                   ("project ", C["muted"]), (self.project or "all", C["text"] | curses.A_BOLD)]
         rw = sum(len(t) for t, _ in right)
-        if rw < w - 40:
+        lw0 = 2 + len("Claude Sessions")
+        if lw0 + len(left[0]) + 2 + rw + 2 > w:  # not enough room: drop the "auto-refresh" note first
+            left = (left[0].replace(" · auto-refresh", ""), left[1])
+        self.puts(0, 1, [("◆ ", C["accent"] | curses.A_BOLD), ("Claude Sessions", C["text"] | curses.A_BOLD), left])
+        if 1 + lw0 + len(left[0]) + 2 + rw + 2 <= w:
             self.puts(0, w - rw - 2, right)
 
         # ---- column layout
@@ -1171,7 +1190,7 @@ class App:
         seq = ""
         try:
             while len(seq) < 64:
-                ch = self.getch(25)
+                ch = self.getch(50)
                 if not isinstance(ch, str) or ch == "\x03":
                     break
                 seq += ch
@@ -1284,12 +1303,18 @@ class App:
             except curses.error:
                 pass
             ch = self.read_key()
+            now = time.time()
+            quick = now - self.last_key < 0.1
+            self.last_key = now
             if ch in ("\n", "\r", curses.KEY_ENTER):
-                if time.time() - shown < 0.15 or self.pending(0.02):
+                if now - shown < 0.15 or quick or self.pending(0.02):
                     continue
                 return True
             if ch in ("\x1b", "\x03"):
                 return False
+            if ch == curses.KEY_RESIZE or isinstance(ch, EscSeq):
+                continue
+            return False  # any other key, or a paste, cancels: stray text must never be able to confirm
 
     def pager(self, text):
         # private temp file, removed as soon as the pager closes
@@ -1361,6 +1386,7 @@ class App:
             self.say("claude command missing from PATH. Is Claude Code installed?", True)
             return False
         note = ""
+        title = clean(title)
         if not here:
             note = forced_problem()
             used = open_new_terminal(resume_cmd(argv), cwd, title)
@@ -1382,7 +1408,10 @@ class App:
         pins = set(state["pinned"]) ^ {sid}
         state["pinned"] = sorted(pins)
         self.state = state
-        if not save_json(STATE, state):
+        if save_json(STATE, state):
+            self.unsaved = None
+        else:
+            self.unsaved = state
             self.say("Couldn't save pins (is the Claude folder read-only?). Pin kept until you quit.", True)
 
     def run(self):
@@ -1411,6 +1440,9 @@ class App:
                 self.reload(quiet=True)
                 continue
             idle = 0
+            now = time.time()
+            self.fast = now - self.last_key < 0.08
+            self.last_key = now
             self.status, self.status_bad = "", False
             if isinstance(ch, Paste):
                 self.say("Ignored pasted text. Paste into search or rename instead.")
@@ -1504,7 +1536,7 @@ class App:
                     self.reload()
                     self.say(f"Renamed to '{clean(t).strip()}'")
         elif ch == "d":
-            if self.pending():  # keys are still arriving: this looks like pasted text, not a decision
+            if self.fast or self.pending():  # keys arrive in a stream: pasted text, not a decision
                 curses.flushinp()
                 self.say("Ignored pasted text.")
                 return False
@@ -1517,14 +1549,20 @@ class App:
             live = [x for x in tg if time.time() - x["updated"] < 120]
 
             def msg(w):
-                warn = "  (one looks LIVE right now!)" if live else ""
+                room = w - 6
                 if len(tg) != 1:
-                    return f"Delete {len(tg)} marked sessions permanently?{warn}"
-                base = len(f" ⚠  Delete '' permanently?{warn} ")
-                if w - base < 20:
-                    warn = "  (LIVE!)" if live else ""
-                    base = len(f" ⚠  Delete '' permanently?{warn} ")
-                return f"Delete '{trunc(tg[0]['title'], max(6, min(50, w - base - 1)))}' permanently?{warn}"
+                    what = f"{len(tg)} marked sessions"
+                    for warn in (("  (one looks LIVE right now!)", " (LIVE!)") if live else ("",)):
+                        m = f"Delete {what} permanently?{warn}"
+                        if len(m) <= room:
+                            return m
+                    return "Delete? (LIVE!)" if live else "Delete?"
+                for warn in (("  (one looks LIVE right now!)", " (LIVE!)") if live else ("",)):
+                    fixed = len(f"Delete '' permanently?{warn}")
+                    tl = min(50, room - fixed)
+                    if tl >= 6:
+                        return f"Delete '{trunc(tg[0]['title'], tl)}' permanently?{warn}"
+                return "Delete? (LIVE!)" if live else "Delete?"
             if self.confirm(msg):
                 errs, gone = 0, []
                 for x in tg:
@@ -1558,8 +1596,12 @@ class App:
             else:
                 self.say("Clipboard tool missing. Run: " + cmd, True)
         elif ch == "v" and s:
+            self.say("Reading transcript…")
+            self.safe_draw()
             self.pager(f"# {clean(s['title'])}\n" + transcript(s["path"]))
         elif ch == "x" and s:
+            self.say("Exporting…")
+            self.safe_draw()
             self.export(s)
         return False
 
@@ -1598,11 +1640,13 @@ def print_list():
             print(f"{s['id']}  {fmt_age(s['updated']):>5}  {s['prompts']:>4}  {clean(s['project']):<28}  "
                   f"{clean(s['title'])[:70]}")
         sys.stdout.flush()
-    except BrokenPipeError:  # for example: --list | head
+    except OSError as e:  # for example: --list | head, or a full disk
         try:
             os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
         except OSError:
             pass
+        if not isinstance(e, BrokenPipeError):
+            sys.exit(f"Could not write the list: {clean(e)}")
 
 
 def launch():
@@ -1668,11 +1712,11 @@ def main():
         cwd, argv = holder["exec"]
         try:
             os.chdir(cwd)
-            print(f"→ {' '.join(argv)}  (in {short_path(cwd)})")
+            print(f"→ {' '.join(argv)}  (in {clean(short_path(cwd))})")
             sys.stdout.flush()
             os.execvp(argv[0], argv)
         except OSError as e:
-            sys.exit(f"Could not start {argv[0]}: {e}")
+            sys.exit(f"Could not start {argv[0]}: {clean(e)}")
 
 
 if __name__ == "__main__":

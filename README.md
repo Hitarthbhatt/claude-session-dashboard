@@ -81,12 +81,12 @@ https://github.com/Hitarthbhatt/claude-session-dashboard
 - Copies the dashboard to `~/.claude/session-dashboard/`
 - Adds `~/.local/bin/claude-sessions`
 - Adds the `/session` command in `~/.claude/commands/session.md`
-- Adds a marked `claude` function to your zsh, bash or fish config. Everything except `--session` goes straight to the real `claude`, and an existing `claude` alias keeps working. If you already define your own `claude` function, setup leaves it alone and you use `claude-sessions` instead. The first change to a file saves a copy next to it as `<name>.claude-sessions.bak`
+- Adds a marked `claude` function to your zsh, bash or fish config. Everything except `--session` goes straight to the real `claude`, and an existing `claude` alias keeps working. If you already define your own `claude` function, setup leaves it alone and you use `claude-sessions` instead. The first change to a file saves a copy next to it as `<name>.claude-sessions.bak` (removed again on uninstall when the file is back to what it was)
 - For bash, also makes login shells (every macOS terminal tab) load `~/.bashrc`, using your existing login file
 - If `CLAUDE_CONFIG_DIR` is set when you run setup, the installed command remembers it
 - Checks everything first. If something is wrong, for example a damaged marker block or a read-only config file, it explains and changes nothing
 
-Run it again to update. To remove it all, run `./setup.sh --uninstall`. Your sessions are never touched, and the `.claude-sessions.bak` copies are left for you to delete.
+Run it again to update. To remove it all, run `./setup.sh --uninstall`. Your sessions are never touched,.
 
 ## Good to know
 

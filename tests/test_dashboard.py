@@ -113,10 +113,16 @@ class Terminals(unittest.TestCase):
 
 class Screen(Clean):
     def drive(self, keys, env=None):
+        stub = Path(TMP) / "stubbin"  # the real claude must never be started by a test
+        stub.mkdir(exist_ok=True)
+        (stub / "claude").write_text('#!/bin/sh\necho "FAKE $@"\n')
+        (stub / "claude").chmod(0o755)
+        env = dict(env or {})
+        env.setdefault("PATH", f"{stub}:{os.environ['PATH']}")
         pid, fd = pty.fork()
         if pid == 0:
             os.environ.update(TERM="xterm-256color", SESSIONS_THEME="dark", LINES="30", COLUMNS="120",
-                              HOME=TMP, **(env or {}))
+                              HOME=TMP, **env)
             os.execv(sys.executable, [sys.executable, str(ROOT / "sessions_tui.py")])
         out = b""
 
@@ -132,7 +138,12 @@ class Screen(Clean):
         pump(1.5)
         for k in keys:
             try:
-                os.write(fd, k)
+                if isinstance(k, tuple):  # (bytes, seconds between bytes): slow paste
+                    for i in range(len(k[0])):
+                        os.write(fd, k[0][i:i + 1])
+                        pump(k[1])
+                else:
+                    os.write(fd, k)
             except OSError:
                 break
             pump(0.4)
@@ -168,6 +179,34 @@ LIVE_SAFE = {"SESSIONS_TERMINAL": "here"}
 
 
 class DataSafety(Clean):
+    def test_slow_pasted_text_never_deletes(self):
+        for n in range(3):
+            make_session(f"p{n}", uid(n))
+        for gap in (0.02, 0.05, 0.2):
+            Screen.drive(self, [(b"add tests\n", gap), b"q"])
+            self.assertEqual(len(t.scan()), 3, gap)
+
+    def test_other_key_cancels_confirm(self):
+        make_session("x")
+        Screen.drive(self, [b"d", b"y", b"\r", b"q"])
+        self.assertEqual(len(t.scan()), 1)
+
+    def test_out_of_range_dates_do_not_crash(self):
+        make_session(raw=json.dumps({"type": "user", "message": {"content": "hi"}, "cwd": TMP,
+                                     "timestamp": "0001-01-01T00:00:00Z"}) + "\n")
+        status, out = Screen.drive(self, [b"q"])
+        self.assertEqual(status, 0, out[-1500:])
+
+    def test_bad_types_inside_cache_entry(self):
+        make_session("ok")
+        t.scan()
+        c = json.loads(t.CACHE.read_text())
+        for e in c["files"].values():
+            e["info"]["first"] = 5
+            e["shown"]["first"] = 5
+        t.CACHE.write_text(json.dumps(c))
+        self.assertEqual(t.scan()[0]["title"], "ok")
+
     def test_pasted_text_never_deletes(self):
         for n in range(3):
             make_session(f"p{n}", uid(n))
@@ -371,7 +410,7 @@ class Setup(unittest.TestCase):
         r = self.run_setup(home, "--uninstall")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual((home / ".profile").read_text(), "echo profile\n")
-        self.assertEqual((home / ".bashrc").read_text(), "")
+        self.assertFalse((home / ".bashrc").exists())  # we created it, so it is removed again
         self.assertFalse((home / ".local/bin/claude-sessions").exists())
 
     def test_alias_and_function_survive(self):
@@ -391,6 +430,22 @@ class Setup(unittest.TestCase):
         r = self.run_setup(home, extra=extra)
         self.assertEqual((home / ".bashrc").read_text(), "claude() { echo MINE; }\n")
         self.assertIn("claude function", r.stdout)
+
+    def test_no_temp_files_and_comment_mentions_are_fine(self):
+        home = Path(tempfile.mkdtemp(dir=TMP))
+        tmpd = Path(tempfile.mkdtemp(dir=TMP))
+        (home / ".bashrc").write_text('# see "# >>> claude session dashboard >>>" docs\n')
+        for args in ((), ("--uninstall",)):
+            r = self.run_setup(home, *args, extra={"TMPDIR": str(tmpd)})
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(list(tmpd.iterdir()), [])
+        self.assertEqual((home / ".bashrc").read_text(), '# see "# >>> claude session dashboard >>>" docs\n')
+
+    def test_uninstall_leaves_nothing_behind(self):
+        home = Path(tempfile.mkdtemp(dir=TMP))
+        self.assertEqual(self.run_setup(home, extra={"CLAUDE_CONFIG_DIR": ""}).returncode, 0)
+        self.assertEqual(self.run_setup(home, "--uninstall", extra={"CLAUDE_CONFIG_DIR": ""}).returncode, 0)
+        self.assertEqual(sorted(p.name for p in home.iterdir()), [])
 
     def test_custom_config_dir_is_remembered(self):
         home = Path(tempfile.mkdtemp(dir=TMP))
