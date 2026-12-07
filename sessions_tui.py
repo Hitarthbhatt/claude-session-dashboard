@@ -18,6 +18,7 @@ Unofficial project, not affiliated with Anthropic.
 """
 import curses
 import json
+import locale
 import os
 import re
 import shlex
@@ -34,12 +35,12 @@ from pathlib import Path
 
 VERSION = "1.0.0"
 HOME = Path.home()
-CLAUDE_DIR = Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude").expanduser()
+CLAUDE_DIR = Path(os.path.abspath(Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude").expanduser()))
 PROJECTS = CLAUDE_DIR / "projects"
 APP = CLAUDE_DIR / "session-dashboard"
 CACHE = APP / "cache.json"
 STATE = APP / "state.json"
-CACHE_VER = 3
+CACHE_VER = 4
 REFRESH_MS = 2000  # auto-refresh interval
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 SORTS = ["recent", "created", "prompts", "size", "title"]
@@ -51,6 +52,8 @@ def detect_light():
     forced = os.environ.get("SESSIONS_THEME", "").lower()
     if forced in ("light", "dark"):
         return forced == "light"
+    if os.environ.get("TERM", "dumb") in ("dumb", "unknown", ""):
+        return False
     try:
         import select, termios, tty
         fd = sys.stdin.fileno()
@@ -58,7 +61,7 @@ def detect_light():
         try:
             tty.setraw(fd)
             os.write(sys.stdout.fileno(), b"\x1b]11;?\x1b\\")
-            buf, end = b"", time.time() + 0.25
+            buf, end = b"", time.time() + 0.5
             while time.time() < end and not (buf.endswith(b"\x07") or buf.endswith(b"\x1b\\")):
                 r, _, _ = select.select([fd], [], [], 0.05)
                 if r:
@@ -105,6 +108,17 @@ def cw(c):
 def clean(s):
     s = re.sub(r"[\r\n\t]+", " ", str(s or ""))
     return "".join(c for c in s if c.isprintable())
+
+
+def safe_text(s):
+    """Text for files and the pager: keeps newlines and tabs, drops escape and other control
+    characters and lone surrogates, so a transcript cannot drive the terminal."""
+    s = str(s) if isinstance(s, str) else ""
+    return "".join(c for c in s if c in "\n\t" or unicodedata.category(c) not in ("Cc", "Cs"))
+
+
+def sstr(v):
+    return v if isinstance(v, str) else None
 
 
 def trunc(s, n, pad=False):
@@ -162,8 +176,10 @@ def iso_ts(s):
 def short_path(p):
     if not p:
         return "?"
-    h = str(HOME)
-    return "~" + p[len(h):] if p.startswith(h) else p
+    h = str(HOME).rstrip(os.sep)
+    if h and (p == h or p.startswith(h + os.sep)):
+        return "~" + p[len(h):]
+    return p
 
 
 # ---------------------------------------------------------------- parsing
@@ -173,12 +189,8 @@ def text_of(content):
     if isinstance(content, list):
         parts = []
         for b in content:
-            if not isinstance(b, dict):
-                continue
-            if b.get("type") == "tool_result":
-                return ""
-            if b.get("type") == "text":
-                parts.append(b.get("text", ""))
+            if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str):
+                parts.append(b["text"])
         return "\n".join(parts)
     return ""
 
@@ -188,54 +200,90 @@ def is_real_prompt(t):
     return bool(s) and not s.startswith("<") and not s.startswith("[Request interrupted")
 
 
+def new_info(p):
+    return dict(id=p.stem, path=str(p), folder=p.parent.name, cwd=None, branch=None,
+                ai_title=None, custom_title=None, first=None, recent=[], prompts=0, msgs=0,
+                created=None, version=None)
+
+
+def valid_info(i):
+    """Cached info that does not look exactly right is thrown away and re-parsed."""
+    try:
+        base = new_info(Path("/x/y"))
+        if not isinstance(i, dict) or set(i) != set(base):
+            return False
+        for k in ("id", "path", "folder"):
+            if not isinstance(i[k], str):
+                return False
+        for k in ("cwd", "branch", "ai_title", "custom_title", "first", "version"):
+            if i[k] is not None and not isinstance(i[k], str):
+                return False
+        if not isinstance(i["recent"], list) or not all(isinstance(x, str) for x in i["recent"]):
+            return False
+        if i["created"] is not None and not isinstance(i["created"], (int, float)):
+            return False
+        return all(type(i[k]) is int for k in ("prompts", "msgs"))
+    except Exception:
+        return False
+
+
+def handle_line(info, line):
+    try:
+        d = json.loads(line)
+    except ValueError:
+        return False
+    if not isinstance(d, dict):
+        return True
+    ty = d.get("type")
+    if ty == "custom-title":
+        info["custom_title"] = sstr(d.get("customTitle")) or info["custom_title"]
+        return True
+    if ty == "ai-title":
+        info["ai_title"] = sstr(d.get("aiTitle")) or info["ai_title"]
+        return True
+    if ty in ("user", "assistant"):
+        info["msgs"] += 1
+    if ty != "user" or d.get("isSidechain") or d.get("isMeta"):
+        return True
+    if not info["cwd"] and sstr(d.get("cwd")):
+        info["cwd"] = d["cwd"]
+    if sstr(d.get("gitBranch")):
+        info["branch"] = d["gitBranch"]
+    if sstr(d.get("version")):
+        info["version"] = d["version"]
+    if not info["created"] and sstr(d.get("timestamp")):
+        info["created"] = iso_ts(d["timestamp"])
+    msg = d.get("message")
+    t = text_of(msg.get("content") if isinstance(msg, dict) else None)
+    if not is_real_prompt(t):
+        return True
+    info["prompts"] += 1
+    t = t.strip()[:400]
+    if not info["first"]:
+        info["first"] = t
+    info["recent"] = (info["recent"] + [t])[-3:]
+    return True
+
+
+def head_of(p, n):
+    with open(p, "rb") as f:
+        return f.read(n).hex()
+
+
 def parse_file(p, info=None, offset=0):
     """Parse from byte offset, continuing a previous info. Returns (info, new_offset)."""
-    info = dict(info) if info else dict(id=p.stem, path=str(p), folder=p.parent.name, cwd=None, branch=None,
-                ai_title=None, custom_title=None, first=None, recent=[], prompts=0,
-                created=None, version=None)
+    info = dict(info) if info else new_info(p)
     with open(p, "rb") as f:
         f.seek(offset)
         for raw in f:
-            if not raw.endswith(b"\n"):
-                break  # half-written line: pick it up on the next refresh
-            offset += len(raw)
             line = raw.decode("utf-8", "replace")
-            if line.startswith('{"type":"custom-title"'):
-                try:
-                    info["custom_title"] = json.loads(line).get("customTitle") or info["custom_title"]
-                except Exception:
-                    pass
-                continue
-            if line.startswith('{"type":"ai-title"'):
-                try:
-                    info["ai_title"] = json.loads(line).get("aiTitle") or info["ai_title"]
-                except Exception:
-                    pass
-                continue
-            if '"type":"user"' not in line:
-                continue
-            try:
-                d = json.loads(line)
-            except Exception:
-                continue
-            if d.get("type") != "user" or d.get("isSidechain") or d.get("isMeta"):
-                continue
-            if not info["cwd"] and d.get("cwd"):
-                info["cwd"] = d["cwd"]
-            if d.get("gitBranch"):
-                info["branch"] = d["gitBranch"]
-            if d.get("version"):
-                info["version"] = d["version"]
-            if not info["created"] and d.get("timestamp"):
-                info["created"] = iso_ts(d["timestamp"])
-            t = text_of((d.get("message") or {}).get("content"))
-            if not is_real_prompt(t):
-                continue
-            info["prompts"] += 1
-            t = t.strip()[:400]
-            if not info["first"]:
-                info["first"] = t
-            info["recent"] = (info["recent"] + [t])[-3:]
+            if not raw.endswith(b"\n"):
+                # last line without a newline: take it if it is complete, else wait for the rest
+                if not handle_line(info, line):
+                    break
+            else:
+                handle_line(info, line)
+            offset += len(raw)
     return info, offset
 
 
@@ -243,69 +291,117 @@ def transcript(path):
     out = []
     with open(path, encoding="utf-8", errors="replace") as f:
         for line in f:
-            if '"type":"user"' not in line and '"type":"assistant"' not in line:
-                continue
             try:
                 d = json.loads(line)
-            except Exception:
+            except ValueError:
                 continue
-            if d.get("isSidechain") or d.get("isMeta"):
+            if not isinstance(d, dict) or d.get("isSidechain") or d.get("isMeta"):
                 continue
             ty = d.get("type")
-            msg = d.get("message") or {}
+            msg = d.get("message")
+            msg = msg if isinstance(msg, dict) else {}
             if ty == "user":
                 t = text_of(msg.get("content"))
                 if is_real_prompt(t):
-                    out.append(f"\n## You  ({d.get('timestamp', '')[:16].replace('T', ' ')})\n\n{t.strip()}\n")
+                    ts = (sstr(d.get("timestamp")) or "")[:16].replace("T", " ")
+                    out.append(f"\n## You  ({ts})\n\n{t.strip()}\n")
             elif ty == "assistant":
-                for b in msg.get("content") or []:
-                    if isinstance(b, dict) and b.get("type") == "text" and b.get("text", "").strip():
+                blocks = msg.get("content")
+                for b in blocks if isinstance(blocks, list) else []:
+                    if not isinstance(b, dict):
+                        continue
+                    if b.get("type") == "text" and isinstance(b.get("text"), str) and b["text"].strip():
                         out.append(f"\n## Claude\n\n{b['text'].strip()}\n")
-                    elif isinstance(b, dict) and b.get("type") == "tool_use":
-                        out.append(f"\n  · tool: {b.get('name')}\n")
-    return "".join(out)
+                    elif b.get("type") == "tool_use":
+                        out.append(f"\n  · tool: {clean(b.get('name'))}\n")
+    return safe_text("".join(out))
 
 
 def load_json(p, default):
     try:
-        return json.loads(Path(p).read_text())
+        return json.loads(Path(p).read_text(encoding="utf-8"))
     except Exception:
         return default
 
 
 def save_json(p, data):
-    APP.mkdir(parents=True, exist_ok=True)
+    """Best effort: a read-only config folder must never stop the dashboard."""
     tmp = Path(f"{p}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(data))
-    tmp.replace(p)
+    try:
+        APP.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(data))
+        tmp.replace(p)
+        return True
+    except (OSError, ValueError):
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        return False
+
+
+def load_state():
+    st = load_json(STATE, {})
+    pins = st.get("pinned") if isinstance(st, dict) else None
+    return {"pinned": sorted({x for x in pins if isinstance(x, str)}) if isinstance(pins, list) else []}
+
+
+_MEM = {"cache": None}
+
+
+def session_files():
+    """Every <projects>/<folder>/<uuid>.jsonl, skipping anything unreadable."""
+    out = []
+    try:
+        folders = sorted(os.scandir(PROJECTS), key=lambda e: e.name)
+    except OSError:
+        return out
+    for d in folders:
+        try:
+            if not d.is_dir():
+                continue
+            with os.scandir(d.path) as it:
+                for e in sorted(it, key=lambda e: e.name):
+                    name = e.name
+                    if name.endswith(".jsonl") and UUID_RE.match(name[:-6]) and e.is_file():
+                        out.append(Path(e.path))
+        except OSError:
+            continue
+    return out
 
 
 def scan(progress=None, force=False):
-    cache = load_json(CACHE, {})
-    if force or cache.get("v") != CACHE_VER:
+    cache = _MEM["cache"]
+    if force or cache is None:
+        cache = load_json(CACHE, {})
+    if (force or not isinstance(cache, dict) or cache.get("v") != CACHE_VER
+            or not isinstance(cache.get("files"), dict)):
         cache = {"v": CACHE_VER, "files": {}}
-    files = sorted(PROJECTS.glob("*/*.jsonl"))
+    files = session_files()
     new_files, sessions = {}, []
     for i, p in enumerate(files):
         try:
             st = p.stat()
-        except FileNotFoundError:
-            continue
-        key = str(p)
-        c = cache["files"].get(key)
-        if c and c["mtime"] == st.st_mtime and c["size"] == st.st_size:
-            info, off = c["info"], c["off"]
-        else:
-            if progress:
-                progress(i + 1, len(files))
-            try:
-                if c and st.st_size >= c["off"]:
+            key = str(p)
+            c = cache["files"].get(key)
+            ok = (isinstance(c, dict) and valid_info(c.get("info")) and type(c.get("off")) is int
+                  and isinstance(c.get("mtime"), (int, float)) and type(c.get("size")) is int
+                  and isinstance(c.get("head"), str))
+            if ok and c["mtime"] == st.st_mtime and c["size"] == st.st_size:
+                info, off, head = c["info"], c["off"], c["head"]
+            else:
+                if progress:
+                    progress(i + 1, len(files))
+                if ok and 0 <= c["off"] <= st.st_size and head_of(p, len(c["head"]) // 2) == c["head"]:
                     info, off = parse_file(p, c["info"], c["off"])  # only new lines
                 else:
                     info, off = parse_file(p)
-            except FileNotFoundError:
-                continue
-        new_files[key] = {"mtime": st.st_mtime, "size": st.st_size, "off": off, "info": info}
+                head = head_of(p, min(off, 256))
+        except (OSError, ValueError):
+            continue
+        new_files[key] = {"mtime": st.st_mtime, "size": st.st_size, "off": off, "head": head, "info": info}
         s = dict(info)
         s["size"] = st.st_size
         s["updated"] = st.st_mtime
@@ -314,32 +410,44 @@ def scan(progress=None, force=False):
         sessions.append(s)
     if new_files != cache["files"]:
         save_json(CACHE, {"v": CACHE_VER, "files": new_files})
+    _MEM["cache"] = {"v": CACHE_VER, "files": new_files}
     return sessions
 
 
 # ---------------------------------------------------------------- actions
 def rename_session(s, title):
     p = Path(s["path"])
+    st = p.stat()
+    needs_nl = False
     with open(p, "rb") as f:
         f.seek(0, 2)
-        needs_nl = False
         if f.tell():
             f.seek(-1, 2)
-            needs_nl = f.read(1) != b"\n"
+            if f.read(1) != b"\n":
+                f.seek(0)
+                last = f.read().rsplit(b"\n", 1)[-1]
+                try:
+                    json.loads(last.decode("utf-8"))
+                except ValueError:
+                    raise RuntimeError("the session is being written right now, try again in a moment")
+                needs_nl = True
     with open(p, "a", encoding="utf-8") as f:
-        if needs_nl:
-            f.write("\n")
-        f.write(json.dumps({"type": "custom-title", "customTitle": title,
-                            "sessionId": s["id"]}, ensure_ascii=False, separators=(",", ":")) + "\n")
+        f.write(("\n" if needs_nl else "") + json.dumps(
+            {"type": "custom-title", "customTitle": title, "sessionId": s["id"]},
+            ensure_ascii=False, separators=(",", ":")) + "\n")
+    try:  # a rename is not activity: keep the old modified time so it does not look live
+        os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
+    except OSError:
+        pass
 
 
 def delete_session(s):
     p = Path(s["path"])
-    if p.parent.parent != PROJECTS or p.suffix != ".jsonl":
+    if p.parent.parent != PROJECTS or p.suffix != ".jsonl" or not UUID_RE.match(p.stem):
         raise RuntimeError("refusing: path outside ~/.claude/projects")
     p.unlink(missing_ok=True)
     side = p.with_suffix("")  # per-session folder (subagents, tool results)
-    if UUID_RE.match(side.name) and side.is_dir():
+    if UUID_RE.match(side.name) and side.is_dir() and not side.is_symlink():
         shutil.rmtree(side)
 
 
@@ -355,6 +463,26 @@ LINUX_ARGS = {"ghostty": ["-e", "{}"], "wezterm": ["start", "--", "{}"], "kitty"
               "xterm": ["-e", "{}"]}
 TERM_PROGRAMS = {"ghostty": "ghostty", "iTerm.app": "iterm", "Apple_Terminal": "terminal",
                  "WezTerm": "wezterm", "kitty": "kitty", "alacritty": "alacritty"}
+TERM_ENVS = {"KITTY_WINDOW_ID": "kitty", "ALACRITTY_WINDOW_ID": "alacritty", "ALACRITTY_SOCKET": "alacritty",
+             "WEZTERM_PANE": "wezterm", "GHOSTTY_RESOURCES_DIR": "ghostty", "KONSOLE_VERSION": "konsole",
+             "GNOME_TERMINAL_SCREEN": "gnome-terminal", "ITERM_SESSION_ID": "iterm"}
+KNOWN_TERMINALS = set(MAC_APPS) | set(LINUX_ARGS) | {"tmux", "cmux", "here"}
+
+
+def current_terminal():
+    cur = TERM_PROGRAMS.get(os.environ.get("TERM_PROGRAM", ""))
+    if not cur:
+        cur = next((v for k, v in TERM_ENVS.items() if os.environ.get(k)), None)
+    if not cur and os.environ.get("TERM") == "alacritty":
+        cur = "alacritty"
+    return cur
+
+
+def bad_terminal_setting():
+    forced = os.environ.get("SESSIONS_TERMINAL", "").strip().lower()
+    if forced and forced not in KNOWN_TERMINALS:
+        return f"SESSIONS_TERMINAL='{clean(forced)[:30]}' is not a known terminal, ignored. "
+    return ""
 
 
 def cmux_bin():
@@ -373,7 +501,7 @@ def mac_app(name):
 
 def available_terminals():
     """Usable terminals, best first: the one we are in, then anything else installed."""
-    forced = os.environ.get("SESSIONS_TERMINAL", "").lower()
+    forced = os.environ.get("SESSIONS_TERMINAL", "").strip().lower()
     if forced == "here":
         return []
     found = []
@@ -389,7 +517,7 @@ def available_terminals():
         gui = []
     if os.environ.get("SSH_CONNECTION"):
         gui = []  # a window would open on the remote machine's screen
-    current = TERM_PROGRAMS.get(os.environ.get("TERM_PROGRAM", ""))
+    current = current_terminal()
     gui.sort(key=lambda n: n != current)  # stable: current terminal first
     found += gui
     if forced:
@@ -401,28 +529,39 @@ def write_launcher(cmd, cwd):
     """One-shot script that runs cmd in the user's own shell, then leaves a shell open."""
     fd, path = tempfile.mkstemp(prefix="claude-session-", suffix=".command")
     shell = os.environ.get("SHELL") or "/bin/sh"
+    if not shutil.which(shell):
+        shell = "/bin/sh"
     inner = f"{cmd}; exec {shlex.quote(shell)} -l"
-    with os.fdopen(fd, "w") as f:
+    # csh and tcsh only accept -l when it is the only flag
+    flags = "-c" if os.path.basename(shell) in ("csh", "tcsh") else "-l -i -c"
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write("#!/bin/sh\n"
                 'rm -f -- "$0"\n'
                 "unset CLAUDECODE CLAUDE_CODE_ENTRYPOINT\n"
-                f"cd {shlex.quote(cwd)} || exit 1\n"
-                f"exec {shlex.quote(shell)} -l -i -c {shlex.quote(inner)}\n")
+                f"cd -- {shlex.quote(cwd)} || exit 1\n"
+                f"exec {shlex.quote(shell)} {flags} {shlex.quote(inner)}\n")
     os.chmod(path, 0o700)
     return path
+
+
+def run_quiet(argv, wait=4):
+    """Run a helper; raises if it fails or takes longer than `wait` seconds."""
+    subprocess.run(argv, check=True, timeout=wait, stdin=subprocess.DEVNULL,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def open_in(name, cmd, cwd, title):
     """Run cmd in a new window of the named terminal. Raises on failure."""
     if name == "cmux":
-        subprocess.run([cmux_bin(), "new-workspace", "--name", title, "--cwd", cwd,
-                        "--command", cmd, "--focus", "true"],
-                       check=True, capture_output=True, timeout=10)
+        run_quiet([cmux_bin(), "new-workspace", "--name", title, "--cwd", cwd,
+                   "--command", cmd, "--focus", "true"])
         return
     script = write_launcher(cmd, cwd)
     try:
         if name == "tmux":
-            argv = ["tmux", "new-window", "-n", title[:30], "-c", cwd, shlex.quote(script)]
+            # tmux expands #(...) in names and folders; ## is a literal #
+            argv = ["tmux", "new-window", "-n", title[:30].replace("#", "##"), "-c",
+                    cwd.replace("#", "##"), shlex.quote(script)]
         elif sys.platform == "darwin":
             app = mac_app(name)
             if name in MAC_ARGS:
@@ -439,7 +578,7 @@ def open_in(name, cmd, cwd, title):
             except subprocess.TimeoutExpired:
                 pass  # still running: the window is open
             return
-        subprocess.run(argv, check=True, capture_output=True, timeout=10)
+        run_quiet(argv)
     except Exception:
         Path(script).unlink(missing_ok=True)
         raise
@@ -460,7 +599,7 @@ def copy_text(text):
     for argv in (["pbcopy"], ["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "-ib"]):
         if shutil.which(argv[0]):
             try:
-                subprocess.run(argv, input=text.encode(), check=True, timeout=3,
+                subprocess.run(argv, input=text.encode("utf-8", "replace"), check=True, timeout=3,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 return True
             except Exception:
@@ -551,7 +690,7 @@ EDIT_KEYS = {
     "\x15": "kill_start", "\x0b": "kill_end",
 }
 # What follows Esc for Option/Alt/Ctrl + arrow keys in common terminals
-ESC_KEYS = {"b": "word_left", "f": "word_right", "\x7f": "kill_word", "[D": "left", "[C": "right",
+ESC_KEYS = {"OD": "left", "OC": "right", "OH": "home", "OF": "end", "b": "word_left", "f": "word_right", "\x7f": "kill_word", "[D": "left", "[C": "right",
             "[H": "home", "[F": "end", "[1;3D": "word_left", "[1;3C": "word_right",
             "[1;5D": "word_left", "[1;5C": "word_right", "[1;9D": "word_left", "[1;9C": "word_right",
             "[3~": "delete"}
@@ -570,9 +709,14 @@ class App:
         self.sort = 0
         self.project = None
         self.marked = set()
-        self.state = load_json(STATE, {"pinned": []})
+        self.state = load_state()
         self.status = ""
+        self.bad = False
         self.exec_after = None
+        self.pasted = ""
+
+    def note(self, msg, bad=False):
+        self.status, self.bad = msg, bad
 
     # -- drawing helpers
     def put(self, y, x, s, attr=0):
@@ -582,6 +726,11 @@ class App:
         t = trunc(s, w - x - (1 if y == h - 1 else 0))
         try:
             self.scr.addstr(y, x, t, attr)
+        except UnicodeError:  # e.g. LC_ALL=C: fall back to plain ASCII
+            try:
+                self.scr.addstr(y, x, t.encode("ascii", "replace").decode(), attr)
+            except (curses.error, UnicodeError):
+                pass
         except curses.error:
             pass
         return sum(cw(c) for c in t)
@@ -665,10 +814,14 @@ class App:
             self.scr.refresh()
 
         cur = self.cur()
-        self.sessions = scan(None if quiet else progress, force)
-        ids = {s["id"] for s in self.sessions}
-        self.marked &= ids
-        self.refilter(keep=cur["id"] if cur else None)
+        try:
+            self.sessions = scan(None if quiet else progress, force)
+        except Exception as e:  # never let one bad refresh close the dashboard
+            self.note(f" Could not read sessions: {clean(e)[:80]}", True)
+            return
+        self.state = load_state()
+        self.marked &= {s["path"] for s in self.sessions}
+        self.refilter(keep=cur["path"] if cur else None)
 
     def projects(self):
         return sorted({s["project"] for s in self.sessions})
@@ -695,10 +848,19 @@ class App:
         self.view = v
         if keep:
             for i, s in enumerate(v):
-                if s["id"] == keep:
+                if s["path"] == keep:
                     self.sel = i
                     break
-        self.sel = max(0, min(self.sel, len(v) - 1))
+        self.clamp()
+
+    def clamp(self):
+        n = len(self.view)
+        self.sel = max(0, min(self.sel, n - 1))
+        self.top = max(0, min(self.top, self.sel))
+
+    def marked_view(self):
+        """Marked sessions that are visible with the current search and project filter."""
+        return [s for s in self.view if s["path"] in self.marked]
 
     def cur(self):
         return self.view[self.sel] if self.view and 0 <= self.sel < len(self.view) else None
@@ -743,10 +905,10 @@ class App:
 
         # ---- rows
         top_y, rows = 3, h - 5
-        if self.sel < self.top:
-            self.top = self.sel
+        self.clamp()
         if self.sel >= self.top + rows:
             self.top = self.sel - rows + 1
+        self.top = max(0, min(self.top, len(self.view) - rows))
         pins = set(self.state.get("pinned", []))
         now = time.time()
         for i in range(rows):
@@ -759,7 +921,7 @@ class App:
             if sel:
                 self.put(y, 0, " " * lw, C["sel"])
                 self.put(y, 0, "▌", C["sel_edge"])
-            if s["id"] in self.marked:
+            if s["path"] in self.marked:
                 self.put(y, 1, "✓", (C["sel_live"] if sel else C["ok"]))
             if s["id"] in pins:
                 self.put(y, 3, "★", C["sel_pin"] if sel else C["pin"])
@@ -773,9 +935,14 @@ class App:
             self.put(y, x_meta + 7, f"{s['prompts']:>6}{fmt_size(s['size']):>8}",
                      C["sel_muted"] if sel else C["muted"])
         if not self.view:
-            self.puts(top_y + 1, 5, [("No sessions match ", C["muted"]),
-                                     (f"'{self.query}'" if self.query else "", C["accent"]),
-                                     ("  ·  esc to clear" if self.query else "", C["faint"])])
+            if self.query:
+                self.puts(top_y + 1, 5, [("No sessions match ", C["muted"]), (f"'{self.query}'", C["accent"]),
+                                         ("  ·  esc to clear", C["faint"])])
+            elif self.sessions:
+                self.puts(top_y + 1, 5, [("No sessions in this project  ·  p to switch", C["muted"])])
+            else:
+                self.puts(top_y + 1, 5, [("No Claude sessions found yet. Start one with ", C["muted"]),
+                                         ("claude", C["accent"])])
 
         if preview:
             self.vline(1, lw + 1, h - 3, C["line"])
@@ -790,7 +957,7 @@ class App:
         self.hline(y, 0, w, C["line"])
         if self.status:
             msg = self.status.strip()
-            bad = any(k in msg.lower() for k in ("fail", "missing", "needs", "error", "can't"))
+            bad = self.bad
             self.put(y, 1, f" {'✗' if bad else '✓'}  {msg} ", C["err"] if bad else C["ok"])
         elif self.cur():
             s = self.cur()
@@ -798,8 +965,11 @@ class App:
                              (f"  ·  {s['branch']}" if s.get("branch") and s["branch"] != "HEAD" else "", C["muted"]),
                              (" ", 0)])
         pos = [(" ", 0)]
+        shown = len(self.marked_view())
         if self.marked:
-            pos += [(f"{len(self.marked)} marked", C["ok"]), ("  ·  ", C["faint"])]
+            hidden = len(self.marked) - shown
+            pos += [(f"{shown} marked" + (f" (+{hidden} hidden)" if hidden else ""), C["ok"]),
+                    ("  ·  ", C["faint"])]
         pos += [(str(self.sel + 1 if self.view else 0), C["text"] | curses.A_BOLD),
                 (f" / {len(self.view)} ", C["muted"])]
         self.puts(y, w - 2 - sum(len(t) for t, _ in pos), pos)
@@ -884,6 +1054,12 @@ class App:
         return out
 
     # -- input helpers
+    def mv(self, y, x):
+        try:
+            self.scr.move(y, x)
+        except curses.error:
+            pass
+
     def ask(self, label, init="", on_change=None):
         """Single-line editor on the bottom row. Returns str, or None on Esc."""
         ed = LineEdit(init)
@@ -894,27 +1070,35 @@ class App:
         try:
             while True:
                 h, w = self.scr.getmaxyx()
-                self.scr.move(h - 1, 0)
-                self.scr.clrtoeol()
+                self.mv(h - 1, 0)
+                try:
+                    self.scr.clrtoeol()
+                except curses.error:
+                    pass
                 x = self.puts(h - 1, 1, [(f" {label} ", self.C["chip"]), ("  ", 0)])
                 shown, col = ed.window(max(5, w - x - 2))
                 self.put(h - 1, x, shown, self.C["text"] | curses.A_BOLD)
                 if not ed.buf:
                     self.put(h - 1, x + 1, "⏎ done · esc cancel", self.C["faint"])
-                try:
-                    self.scr.move(h - 1, min(w - 1, x + col))
-                except curses.error:
-                    pass
+                self.mv(h - 1, min(w - 1, x + col))
                 self.scr.refresh()
-                ch = self.scr.get_wch()
+                try:
+                    ch = self.scr.get_wch()
+                except KeyboardInterrupt:
+                    return None
                 before = ed.text
                 if ch in ("\n", "\r", curses.KEY_ENTER):
+                    curses.flushinp()  # drop whatever a multi-line paste left behind
                     return ed.text
                 if ch == "\x1b":
-                    seq = self.rest_of_escape()
+                    seq = self.esc_seq()
                     if not seq:
                         return None
-                    ed.do(ESC_KEYS.get(seq))
+                    if seq == "[200~":  # bracketed paste: one line, never submits
+                        for c in clean(self.pasted):
+                            ed.insert(c)
+                    else:
+                        ed.do(ESC_KEYS.get(seq))
                 elif ch in EDIT_KEYS:
                     ed.do(EDIT_KEYS[ch])
                 elif isinstance(ch, str):
@@ -933,9 +1117,12 @@ class App:
             except curses.error:
                 pass
 
-    def rest_of_escape(self):
-        """Characters that arrived together with Esc; empty for a plain Esc press."""
+    def esc_seq(self):
+        """What arrived together with Esc: '' for a plain Esc press, else the sequence.
+        Terminal replies (OSC) and bracketed pastes are read to their end so that none of
+        their text is mistaken for key presses; a paste is left in self.pasted."""
         seq = ""
+        self.pasted = ""
         self.scr.timeout(25)
         try:
             while len(seq) < 8:
@@ -943,32 +1130,78 @@ class App:
                 if not isinstance(ch, str):
                     break
                 seq += ch
+                if seq[0] in "]P^_X":  # OSC, DCS, ...: runs to BEL or Esc \
+                    while len(seq) < 256 and not (seq.endswith("\x07") or seq.endswith("\x1b\\")):
+                        more = self._next(50)
+                        if not more:
+                            break
+                        seq += more
+                    break
                 if seq[0] not in "[O" or (len(seq) > 1 and (ch.isalpha() or ch == "~")):
                     break
+            if seq == "[200~":
+                self.pasted = self.read_paste()
         except curses.error:
             pass
         finally:
             self.scr.timeout(-1)
         return seq
 
+    def _next(self, ms):
+        self.scr.timeout(ms)
+        ch = self.scr.get_wch()
+        return ch if isinstance(ch, str) else ""
+
+    def read_paste(self):
+        out, end = [], "\x1b[201~"
+        self.scr.timeout(400)
+        try:
+            while len(out) < 200000:
+                ch = self.scr.get_wch()
+                if isinstance(ch, str):
+                    out.append(ch)
+                    if "".join(out[-6:]) == end:
+                        del out[-6:]
+                        break
+        except curses.error:
+            pass
+        return "".join(out)
+
     def confirm(self, msg):
-        """Enter = yes, Esc = no. Other keys are ignored."""
-        h, w = self.scr.getmaxyx()
-        y = h - 2
-        self.scr.move(y, 0)
-        self.scr.clrtoeol()
-        self.hline(y, 0, w, self.C["line"])
-        self.put(y, 1, f" ⚠  {msg.strip()} ", self.C["err"])
-        self.scr.move(h - 1, 0)
-        self.scr.clrtoeol()
-        self.chips(h - 1, w, [("⏎", "yes"), ("esc", "cancel")])
-        self.scr.refresh()
+        """Enter = yes, Esc = no. Other keys are ignored, and so is anything that arrives in the
+        first moments, so a paste can never answer for the user."""
+        curses.flushinp()
+        shown = time.time()
         while True:
-            ch = self.scr.get_wch()
-            if ch in ("\n", "\r", curses.KEY_ENTER):
-                return True
-            if ch == "\x1b":
+            h, w = self.scr.getmaxyx()
+            y = h - 2
+            self.mv(y, 0)
+            try:
+                self.scr.clrtoeol()
+            except curses.error:
+                pass
+            self.hline(y, 0, w, self.C["line"])
+            self.put(y, 1, f" ⚠  {msg.strip()} ", self.C["err"])
+            self.mv(h - 1, 0)
+            try:
+                self.scr.clrtoeol()
+            except curses.error:
+                pass
+            self.chips(h - 1, w, [("⏎", "yes"), ("esc", "cancel")])
+            self.scr.refresh()
+            try:
+                ch = self.scr.get_wch()
+            except KeyboardInterrupt:
                 return False
+            early = time.time() - shown < 0.25
+            if ch == "\x1b":
+                if not self.esc_seq():
+                    return False
+            elif ch == curses.KEY_RESIZE:
+                self.scr.erase()
+                self.draw()
+            elif ch in ("\n", "\r", curses.KEY_ENTER) and not early:
+                return True
 
     def pager(self, text):
         # private temp file, removed as soon as the pager closes
@@ -976,55 +1209,111 @@ class App:
             f.write(text)
             f.flush()
             curses.endwin()
-            if shutil.which("less"):
-                subprocess.call(["less", "-R", "+G", f.name])
-            else:
-                print(text)
-                input("\nPress Enter to go back ")
+            old = signal.signal(signal.SIGINT, signal.SIG_IGN)  # Ctrl+C belongs to less
+            try:
+                if shutil.which("less") and os.environ.get("TERM", "dumb") != "dumb":
+                    subprocess.call(["less", "-R", "+G", f.name])
+                else:
+                    print(text)
+                    input("\nPress Enter to go back ")
+            except (KeyboardInterrupt, EOFError):
+                pass
+            finally:
+                signal.signal(signal.SIGINT, old)
+        self.scr.clearok(True)
         self.scr.refresh()
+        curses.flushinp()
 
     def help(self):
         C = self.C
-        self.scr.erase()
-        h, w = self.scr.getmaxyx()
-        self.puts(0, 1, [("◆ ", C["accent"] | curses.A_BOLD), ("Keyboard shortcuts", C["text"] | curses.A_BOLD)])
-        self.hline(1, 0, w, C["line"])
-        y = 3
+        rows = []
         for line in HELP.strip("\n").splitlines():
             section, key, desc = line[:18].strip(), line[18:28].strip(), line[28:].strip()
-            if section:
-                if y > 3:
-                    y += 1
-                self.put(y, 3, section.upper(), C["muted"] | curses.A_BOLD)
-            self.puts(y, 20, [(f"{key:<10}", C["accent"] | curses.A_BOLD), (desc, C["text"])])
-            y += 1
-        self.hline(h - 2, 0, w, C["line"])
-        self.puts(h - 1, 1, [(" any key ", C["chip"]), ("  back to sessions", C["muted"])])
-        self.scr.refresh()
-        self.scr.get_wch()
+            rows.append((section, key, desc))
+        off = 0
+        while True:
+            self.scr.erase()
+            h, w = self.scr.getmaxyx()
+            self.puts(0, 1, [("◆ ", C["accent"] | curses.A_BOLD), ("Keyboard shortcuts", C["text"] | curses.A_BOLD)])
+            self.hline(1, 0, w, C["line"])
+            room = max(1, h - 5)
+            gaps = len(rows) + sum(1 for r in rows[1:] if r[0]) <= room  # blank lines only if they fit
+            lines = []
+            for section, key, desc in rows:
+                if section and lines and gaps:
+                    lines.append(None)
+                lines.append((section, key, desc))
+            off = max(0, min(off, len(lines) - room))
+            y = 3
+            for item in lines[off:off + room]:
+                if item:
+                    section, key, desc = item
+                    if section:
+                        self.put(y, 3, section.upper(), C["muted"] | curses.A_BOLD)
+                    self.puts(y, 20, [(f"{key:<10}", C["accent"] | curses.A_BOLD), (desc, C["text"])])
+                y += 1
+            self.hline(h - 2, 0, w, C["line"])
+            more = "  ↑/↓ scroll · any other key goes back" if len(lines) > room else "  back to sessions"
+            self.puts(h - 1, 1, [(" any key ", C["chip"]), (more, C["muted"])])
+            self.scr.refresh()
+            try:
+                ch = self.scr.get_wch()
+            except KeyboardInterrupt:
+                return
+            if ch in (curses.KEY_DOWN, "j"):
+                off += 1
+            elif ch in (curses.KEY_UP, "k"):
+                off -= 1
+            elif ch == curses.KEY_NPAGE:
+                off += room
+            elif ch == curses.KEY_PPAGE:
+                off -= room
+            elif ch == curses.KEY_RESIZE:
+                continue
+            else:
+                if ch == "\x1b":
+                    self.esc_seq()
+                return
 
     # -- actions
     def open_session(self, cwd, argv, title, here=False):
         """Run argv in a new terminal, or in this one. True means the dashboard should close."""
-        if not cwd or not os.path.isdir(cwd):
-            self.status = f" Folder missing: {cwd}. Can't open a session there."
+        if not cwd:
+            self.note(" No folder is recorded for this session. Can't open it.", True)
+            return False
+        if not os.path.isabs(cwd) or not os.path.isdir(cwd):
+            self.note(f" Folder missing: {clean(cwd)}. Can't open a session there.", True)
             return False
         if not shutil.which("claude"):
-            self.status = " claude command missing from PATH. Is Claude Code installed?"
+            self.note(" claude command missing from PATH. Is Claude Code installed?", True)
             return False
         if not here:
-            used = open_new_terminal(shlex.join(argv), cwd, title)
+            cmd = shlex.join(argv)
+            if os.environ.get("CLAUDE_CONFIG_DIR"):
+                cmd = shlex.join(["env", f"CLAUDE_CONFIG_DIR={CLAUDE_DIR}"]) + " " + cmd
+            self.note(" Opening…")
+            self.draw()
+            used = open_new_terminal(cmd, cwd, title)
+            warn = bad_terminal_setting()
             if used:
-                self.status = f" Opened '{title}' in {MAC_APPS.get(used, used)}"
+                self.note(f" {warn}Opened '{title}' in {MAC_APPS.get(used, used)}")
                 return False
+            if warn:
+                self.note(" " + warn.strip(), True)
         self.exec_after = (cwd, argv)  # no other terminal available: use this one
         return True
 
     def targets(self):
-        if self.marked:
-            return [s for s in self.sessions if s["id"] in self.marked]
+        if self.marked_view():
+            return self.marked_view()
         c = self.cur()
         return [c] if c else []
+
+    def toggle_pin(self, sid):
+        pins = set(load_state()["pinned"]) ^ {sid}  # re-read: another dashboard may have changed it
+        self.state = {"pinned": sorted(pins)}
+        if not save_json(STATE, self.state):
+            self.note(" Pin kept for this window only: could not save it.", True)
 
     def run(self):
         try:
@@ -1033,6 +1322,7 @@ class App:
             pass
         self.setup_colors()
         self.scr.keypad(True)
+        curses.flushinp()
         self.reload()
         idle = 0
         while True:
@@ -1045,17 +1335,26 @@ class App:
             except curses.error:  # no key pressed: auto-refresh
                 idle += 1
                 if idle >= 2:
-                    self.status = ""
+                    self.note("")
                 self.reload(quiet=True)
                 continue
             finally:
                 self.scr.timeout(-1)  # prompts, confirms and help wait for a key
             idle = 0
-            self.status = ""
+            self.note("")
             s = self.cur()
             n = len(self.view)
             h, _ = self.scr.getmaxyx()
             page = max(1, h - 5)
+            if ch == "\x1b":
+                seq = self.esc_seq()  # arrow keys we do not know, pastes and replies are not Esc
+                if seq:
+                    continue
+                if self.query:  # Esc: clear search first, otherwise close dashboard
+                    self.query = ""
+                    self.refilter(keep=s["path"] if s else None)
+                    continue
+                return
             if ch in ("q", "Q"):
                 return
             elif ch in (curses.KEY_DOWN, "j"):
@@ -1074,9 +1373,10 @@ class App:
                 self.help()
             elif ch == "R":
                 self.reload(force=True)
-                self.status = " Reloaded"
+                if not self.status:
+                    self.note(" Reloaded")
             elif ch == "/":
-                old = self.query
+                old, keep = self.query, s["path"] if s else None
 
                 def live(q):
                     self.query = q
@@ -1085,64 +1385,69 @@ class App:
                 res = self.ask("search", self.query, on_change=live)
                 if res is None:
                     self.query = old
-                    self.refilter()
-            elif ch == "\x1b":  # Esc: clear search first, otherwise close dashboard
-                if self.query:
-                    self.query = ""
-                    self.refilter(keep=s["id"] if s else None)
-                else:
-                    return
+                    self.refilter(keep=keep)
             elif ch == "s":
                 self.sort = (self.sort + 1) % len(SORTS)
-                self.refilter(keep=s["id"] if s else None)
+                self.refilter(keep=s["path"] if s else None)
             elif ch == "p":
                 ps = [None] + self.projects()
                 self.project = ps[(ps.index(self.project) + 1) % len(ps)] if self.project in ps else None
                 self.sel = 0
                 self.refilter()
             elif ch == " " and s:
-                self.marked ^= {s["id"]}
+                self.marked ^= {s["path"]}
                 self.sel = min(n - 1, self.sel + 1)
             elif ch == "a":
-                self.marked |= {x["id"] for x in self.view}
+                self.marked |= {x["path"] for x in self.view}
             elif ch == "u":
                 self.marked.clear()
             elif ch == "E":
-                empties = {x["id"] for x in self.view if x["prompts"] == 0}
+                now = time.time()
+                empties = {x["path"] for x in self.view if x["msgs"] == 0 and x["prompts"] == 0
+                           and not x["custom_title"] and now - x["updated"] >= 120}
                 self.marked |= empties
-                self.status = f" Marked {len(empties)} empty sessions. Press d to delete them."
+                self.note(f" Marked {len(empties)} empty sessions. Press d to delete them." if empties
+                          else " No empty sessions found.")
             elif ch == "*" and s:
-                pins = set(self.state.get("pinned", []))
-                pins ^= {s["id"]}
-                self.state["pinned"] = sorted(pins)
-                save_json(STATE, self.state)
-                self.refilter(keep=s["id"])
+                self.toggle_pin(s["id"])
+                self.refilter(keep=s["path"])
             elif ch == "r" and s:
-                t = self.ask("rename", s["custom_title"] or s["title"] if s["prompts"] else "")
+                t = self.ask("rename", s["custom_title"] or s["ai_title"] or s["first"] or "")
                 if t and t.strip():
-                    rename_session(s, t.strip())
-                    self.reload()
-                    self.status = f" Renamed to '{t.strip()}'"
+                    try:
+                        rename_session(s, t.strip())
+                    except Exception as e:
+                        self.note(f" Rename failed: {clean(e)[:80]}", True)
+                    else:
+                        self.reload()
+                        self.note(f" Renamed to '{t.strip()}'")
             elif ch == "d":
                 tg = self.targets()
                 if not tg:
                     continue
                 live = [x for x in tg if time.time() - x["updated"] < 120]
-                what = f"'{trunc(tg[0]['title'], 50)}'" if len(tg) == 1 else f"{len(tg)} marked sessions"
                 warn = "  (one looks LIVE right now!)" if live else ""
+                if len(tg) == 1:
+                    room = max(8, self.scr.getmaxyx()[1] - 38 - len(warn))
+                    what = f"'{trunc(tg[0]['title'], min(50, room))}'"
+                else:
+                    what = f"{len(tg)} marked sessions"
                 if self.confirm(f" Delete {what} permanently?{warn}"):
                     errs = 0
+                    gone = []
                     for x in tg:
                         try:
                             delete_session(x)
+                            gone.append(x)
                         except Exception:
                             errs += 1
-                    pins = set(self.state.get("pinned", [])) - {x["id"] for x in tg}
-                    self.state["pinned"] = sorted(pins)
-                    save_json(STATE, self.state)
-                    self.marked.clear()
+                    self.marked -= {x["path"] for x in gone}
                     self.reload()
-                    self.status = f" Deleted {len(tg) - errs} session(s)" + (f", {errs} failed" if errs else "")
+                    left = {x["id"] for x in self.sessions}  # a copy under another project keeps its pin
+                    pins = set(load_state()["pinned"]) - ({x["id"] for x in gone} - left)
+                    self.state = {"pinned": sorted(pins)}
+                    save_json(STATE, self.state)
+                    self.note(f" Deleted {len(gone)} session(s)" + (f", {errs} failed" if errs else ""), bool(errs))
             elif ch in ("\n", "\r", curses.KEY_ENTER, "o", "f") and s:
                 argv = ["claude", "--resume", s["id"]] + (["--fork-session"] if ch == "f" else [])
                 title = ("fork: " if ch == "f" else "") + trunc(s["title"], 40)
@@ -1152,22 +1457,44 @@ class App:
                 if self.open_session(s["cwd"], ["claude"], "new: " + os.path.basename(s["cwd"] or "")):
                     return
             elif ch == "c" and s:
-                cmd = f"cd {shlex.quote(s['cwd'] or '.')} && claude --resume {s['id']}"
-                self.status = (" Copied: " if copy_text(cmd) else " Clipboard tool missing. Run: ") + cmd
+                cmd = f"cd {shlex.quote(s['cwd'] or '.')} && claude --resume {shlex.quote(s['id'])}"
+                ok = copy_text(cmd)
+                self.note((" Copied: " if ok else " Clipboard tool missing. Run: ") + clean(cmd), not ok)
             elif ch == "v" and s:
-                self.pager(f"# {s['title']}\n" + transcript(s["path"]))
+                try:
+                    text = f"# {clean(s['title'])}\n" + transcript(s["path"])
+                except OSError as e:
+                    self.note(f" Can't read the transcript: {clean(e)[:80]}", True)
+                else:
+                    self.pager(text)
             elif ch == "x" and s:
-                safe = re.sub(r"[^\w\- ]+", "", s["title"])[:60].strip().replace(" ", "-") or s["id"]
-                folder = HOME / "Downloads"
-                out = (folder if folder.is_dir() else HOME) / f"claude-session-{safe}.md"
-                out.write_text(f"# {s['title']}\n\nSession `{s['id']}` · {short_path(s['cwd'])}\n"
-                               + transcript(s["path"]), encoding="utf-8")
-                self.status = f" Exported to {short_path(str(out))}"
+                try:
+                    self.export(s)
+                except Exception as e:
+                    self.note(f" Export failed: {clean(e)[:80]}", True)
+            self.clamp()
+
+    def export(self, s):
+        safe = re.sub(r"[^\w\- ]+", "", s["title"])[:60].strip().replace(" ", "-") or "session"
+        folder = HOME / "Downloads"
+        base = folder if folder.is_dir() else HOME
+        body = (f"# {clean(s['title'])}\n\nSession `{s['id']}` · {clean(short_path(s['cwd']))}\n"
+                + transcript(s["path"]))
+        for n in range(1, 1000):  # never overwrite an earlier export
+            out = base / f"claude-session-{safe}-{s['id'][:8]}{'' if n == 1 else '-' + str(n)}.md"
+            try:
+                with open(out, "x", encoding="utf-8") as f:
+                    f.write(body)
+                break
+            except FileExistsError:
+                continue
+        self.note(f" Exported to {clean(short_path(str(out)))}")
 
 
 def print_list():
     for s in sorted(scan(), key=lambda s: -s["updated"]):
-        print(f"{s['id']}  {fmt_age(s['updated']):>5}  {s['prompts']:>4}  {s['project']:<28}  {clean(s['title'])[:70]}")
+        print(f"{s['id']}  {fmt_age(s['updated']):>5}  {s['prompts']:>4}  "
+              f"{trunc(s['project'], 28, pad=True)}  {clean(s['title'])[:70]}")
 
 
 def launch():
@@ -1183,7 +1510,7 @@ def main():
     args = sys.argv[1:]
     unknown = [a for a in args if a not in ("--list", "--launch", "--version", "--help", "-h")]
     if unknown:
-        sys.exit(f"Unknown option: {unknown[0]}. Try --help.")
+        sys.exit(f"Unknown option: {clean(unknown[0])}. Try --help.")
     if "--help" in args or "-h" in args:
         print(__doc__.strip())
         return
@@ -1193,25 +1520,62 @@ def main():
     if "--launch" in args:
         launch()
         return
+    try:
+        locale.setlocale(locale.LC_ALL, "")
+    except locale.Error:
+        pass
     if "--list" in args or not (sys.stdin.isatty() and sys.stdout.isatty()):
-        print_list()
+        try:
+            print_list()
+            sys.stdout.flush()
+        except BrokenPipeError:  # e.g. piped to head
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
         return
     signal.signal(signal.SIGHUP, signal.SIG_DFL)  # closing the tab always ends the process
+    signal.signal(signal.SIGTERM, lambda *a: sys.exit(143))  # let curses restore the terminal
     os.environ.setdefault("ESCDELAY", "25")
     global LIGHT
     LIGHT = detect_light()
     holder = {}
+    paste = os.environ.get("TERM", "dumb") not in ("dumb", "unknown", "")
 
     def wrapped(scr):
         app = App(scr)
-        app.run()
+
+        def on_stop(sig, frame):  # Ctrl+Z: give the terminal back, then take it again on fg
+            curses.endwin()
+            signal.signal(signal.SIGTSTP, signal.SIG_DFL)
+            os.kill(os.getpid(), signal.SIGTSTP)
+
+        def on_cont(sig, frame):
+            signal.signal(signal.SIGTSTP, on_stop)
+            scr.clearok(True)
+
+        signal.signal(signal.SIGTSTP, on_stop)
+        signal.signal(signal.SIGCONT, on_cont)
+        if paste:
+            os.write(1, b"\x1b[?2004h")  # bracketed paste: pasted text arrives marked as a paste
+        try:
+            app.run()
+        finally:
+            if paste:
+                os.write(1, b"\x1b[?2004l")
         holder["exec"] = app.exec_after
 
-    curses.wrapper(wrapped)
+    try:
+        curses.wrapper(wrapped)
+    except KeyboardInterrupt:
+        pass
+    except curses.error as e:
+        sys.exit(f"Can't use this terminal (TERM={clean(os.environ.get('TERM'))}): {e}. "
+                 "Use `claude-sessions --list` instead.")
     if holder.get("exec"):
         cwd, argv = holder["exec"]
-        os.chdir(cwd)
-        print(f"→ {' '.join(argv)}  (in {short_path(cwd)})")
+        try:
+            os.chdir(cwd)
+        except OSError as e:
+            sys.exit(f"Can't open {clean(cwd)}: {e}")
+        print(f"→ {clean(' '.join(argv))}  (in {clean(short_path(cwd))})")
         os.execvp(argv[0], argv)
 
 

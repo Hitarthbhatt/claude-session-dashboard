@@ -5,90 +5,209 @@
 set -euo pipefail
 
 REPO_RAW="https://raw.githubusercontent.com/Hitarthbhatt/claude-session-dashboard/${REF:-main}"
-CLAUDE_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
-APP_DIR="$CLAUDE_DIR/session-dashboard"
-COMMAND_FILE="$CLAUDE_DIR/commands/session.md"
 BIN_DIR="$HOME/.local/bin"
 BIN="$BIN_DIR/claude-sessions"
 BEGIN="# >>> claude session dashboard >>>"
 END="# <<< claude session dashboard <<<"
+BEGIN2="# >>> claude session dashboard login >>>"
+END2="# <<< claude session dashboard login <<<"
 MARK="claude-session-dashboard"
+CUSTOM_DIR=""
 
 say()  { printf '  \033[32m✓\033[0m %s\n' "$*"; }
 warn() { printf '  \033[33m!\033[0m %s\n' "$*"; }
 die()  { printf '  \033[31m✗\033[0m %s\n' "$*" >&2; exit 1; }
 
+# Absolute path to the Claude config folder (a relative CLAUDE_CONFIG_DIR is resolved now).
+resolve_dir() {
+  case "$1" in
+    "~")   printf '%s' "$HOME" ;;
+    "~/"*) printf '%s' "$HOME/${1#\~/}" ;;
+    /*)    printf '%s' "$1" ;;
+    *)     printf '%s' "$PWD/$1" ;;
+  esac
+}
+
+# Shell-safe single quoting for bash and zsh (and sh)
+q_sh() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
+# ... and for fish, where backslash and quote are escaped inside single quotes
+q_fish() { printf "'%s'" "$(printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e "s/'/\\\\'/g")"; }
+
+# Every file that could hold our shell function
+rc_candidates() {
+  printf '%s\n' "${ZDOTDIR:-$HOME}/.zshrc" "$HOME/.zshrc" "$HOME/.bashrc" "$HOME/.bash_profile" \
+    "$HOME/.bash_login" "$HOME/.profile" "${XDG_CONFIG_HOME:-$HOME/.config}/fish/config.fish"
+}
+
+# First login file bash reads (bash does not read the later ones when an earlier one exists)
+bash_login_file() {
+  local f
+  for f in "$HOME/.bash_profile" "$HOME/.bash_login" "$HOME/.profile"; do
+    if [ -f "$f" ]; then printf '%s' "$f"; return; fi
+  done
+}
+
+# Where the claude function goes for the current shell. Prints nothing for an unknown shell.
 rc_file() {
+  local f
   case "$(basename "${SHELL:-sh}")" in
     zsh)  echo "${ZDOTDIR:-$HOME}/.zshrc" ;;
-    bash) if [ "$(uname)" = Darwin ] && [ ! -f "$HOME/.bashrc" ]; then echo "$HOME/.bash_profile"; else echo "$HOME/.bashrc"; fi ;;
+    bash) if [ "$(uname)" = Darwin ] && [ ! -f "$HOME/.bashrc" ]; then
+            f="$(bash_login_file)"; echo "${f:-$HOME/.bash_profile}"
+          else echo "$HOME/.bashrc"; fi ;;
     fish) echo "${XDG_CONFIG_HOME:-$HOME/.config}/fish/config.fish" ;;
     *)    echo "" ;;
   esac
 }
 
-# Remove our block from an rc file. Writes through symlinks so dotfile setups survive.
+# block_state FILE BEGIN END -> none | ok | broken
+# ok means exactly one start line and one end line, in that order, each exactly our marker.
+block_state() {
+  [ -f "$1" ] || { echo none; return; }
+  awk -v b="$2" -v e="$3" '
+    index($0, b) { nb++; if ($0 != b || st != 0) bad = 1; st = 1; next }
+    index($0, e) { ne++; if ($0 != e || st != 1) bad = 1; st = 0; next }
+    END { if (bad || nb != ne || st != 0 || nb > 1) print "broken"; else if (nb == 1) print "ok"; else print "none" }
+  ' "$1"
+}
+
+# Remove our block (only when it is exactly one well-formed pair). Writes through symlinks.
 strip_block() {
-  local rc="$1" tmp
-  grep -qF "$BEGIN" "$rc" 2>/dev/null || return 0
-  grep -qF "$END" "$rc" || die "$rc has a start marker but no end marker. Please fix it by hand."
+  local rc="$1" b="$2" e="$3" tmp
+  [ "$(block_state "$rc" "$b" "$e")" = ok ] || return 0
   tmp="$(mktemp)"
-  awk -v b="$BEGIN" -v e="$END" '$0==b{skip=1} !skip{print} $0==e{skip=0}' "$rc" > "$tmp"
+  awk -v b="$b" -v e="$e" '$0==b{skip=1} !skip{print} $0==e{skip=0}' "$rc" > "$tmp"
   cat "$tmp" > "$rc"
   rm -f "$tmp"
 }
 
-backup() { if [ -f "$1" ]; then cp "$1" "$1.bak-$(date +%Y%m%d%H%M%S)"; fi; }
+# One backup per file, of the original: re-running never piles up more.
+backup() { if [ -f "$1" ] && [ ! -e "$1.claude-sessions.bak" ]; then cp -p "$1" "$1.claude-sessions.bak"; fi; }
+
+writable() {  # a file we can write, or one we could create
+  local f="$1"
+  if [ -e "$f" ]; then [ -w "$f" ]; return; fi
+  f="$(dirname "$f")"
+  while [ ! -d "$f" ] && [ "$f" != "/" ] && [ "$f" != "." ]; do f="$(dirname "$f")"; done
+  [ -w "$f" ]
+}
 
 uninstall() {
-  local rc; rc="$(rc_file)"
-  if [ -n "$rc" ] && grep -qF "$BEGIN" "$rc" 2>/dev/null; then
-    backup "$rc"; strip_block "$rc"; say "Removed shell function from $rc"
+  local rc f b e pair
+  # the installed command remembers a custom config folder
+  if [ -z "$CUSTOM_DIR" ] && [ -f "$BIN" ] && grep -qF "$MARK" "$BIN"; then
+    f="$(sed -n "s/^# $MARK-dir: //p" "$BIN" | head -n 1)"
+    if [ -n "$f" ]; then CLAUDE_DIR="$f"; fi
   fi
+  APP_DIR="$CLAUDE_DIR/session-dashboard"
+  COMMAND_FILE="$CLAUDE_DIR/commands/session.md"
+  while IFS= read -r rc; do
+    [ -f "$rc" ] || continue
+    for pair in "$BEGIN|$END" "$BEGIN2|$END2"; do
+      b="${pair%%|*}"; e="${pair#*|}"
+      case "$(block_state "$rc" "$b" "$e")" in
+        ok) strip_block "$rc" "$b" "$e"; say "Removed shell function from $rc"
+            if [ ! -s "$rc" ]; then rm -f "$rc"; fi
+            rm -f "$rc.claude-sessions.bak" ;;
+        broken) warn "$rc has damaged claude session dashboard markers. Left it alone: please remove the block by hand." ;;
+      esac
+    done
+  done <<EOF2
+$(rc_candidates | awk '!seen[$0]++')
+EOF2
   if grep -qF "$MARK" "$COMMAND_FILE" 2>/dev/null; then rm -f "$COMMAND_FILE"; say "Removed /session"; fi
   if grep -qF "$MARK" "$BIN" 2>/dev/null; then rm -f "$BIN"; say "Removed $BIN"; fi
-  rm -f "$APP_DIR/sessions_tui.py" "$APP_DIR/cache.json" "$APP_DIR/state.json"
-  rm -rf "$APP_DIR/__pycache__"
+  rm -f "${APP_DIR:?}/sessions_tui.py" "${APP_DIR:?}/cache.json" "${APP_DIR:?}/state.json"
+  rm -f "${APP_DIR:?}"/cache.json.*.tmp "${APP_DIR:?}"/state.json.*.tmp
+  rm -rf "${APP_DIR:?}/__pycache__"
   rmdir "$APP_DIR" 2>/dev/null || true
   say "Uninstalled. Your Claude sessions were not touched."
 }
 
-install() {
-  local py="" c src tmp rc q_app q_py
+find_python() {
+  local c dir clean="" old_ifs="$IFS" venv="${VIRTUAL_ENV:-}"
+  # skip an active virtualenv: it would be hard-coded and vanish with it
+  IFS=:
+  for dir in $PATH; do
+    if [ -n "$venv" ] && [ "$dir" = "$venv/bin" ]; then continue; fi
+    clean="$clean${clean:+:}$dir"
+  done
+  IFS="$old_ifs"
   for c in python3 /opt/homebrew/bin/python3 /usr/local/bin/python3 /usr/bin/python3; do
-    if "$c" -c 'import sys, curses; sys.exit(sys.version_info < (3, 8))' 2>/dev/null; then
-      py="$(command -v "$c")"; break
+    if PATH="$clean" "$c" -c 'import sys, curses; sys.exit(sys.version_info < (3, 8))' 2>/dev/null; then
+      PATH="$clean" command -v "$c"
+      return
     fi
   done
-  [ -n "$py" ] || die "Python 3.8+ with curses is required."
+}
+
+install() {
+  local py src tmp rc q_bin f login pair fn_ok=""
+  py="$(find_python || true)"
+  [ -n "$py" ] || die "Python 3.8+ with curses is required (python3 not found)."
   say "Python: $py"
   command -v claude >/dev/null 2>&1 || warn "claude is not on your PATH yet. Install Claude Code to open sessions."
 
-  # 1. The dashboard: from this clone, or downloaded when piped from curl
-  mkdir -p "$APP_DIR" "$BIN_DIR" "$(dirname "$COMMAND_FILE")"
+  # ---- check everything first, so a problem never leaves a half install
+  APP_DIR="$CLAUDE_DIR/session-dashboard"
+  COMMAND_FILE="$CLAUDE_DIR/commands/session.md"
+  if [ -e "$BIN" ] && ! grep -qF "$MARK" "$BIN" 2>/dev/null; then
+    die "$BIN already exists and is not ours. Move it away and run setup again. Nothing was changed."
+  fi
+  mkdir -p "$APP_DIR" "$BIN_DIR" "$(dirname "$COMMAND_FILE")" 2>/dev/null \
+    || die "Cannot create folders under $CLAUDE_DIR or $BIN_DIR. Nothing was changed."
+  { [ -w "$APP_DIR" ] && [ -w "$BIN_DIR" ] && [ -w "$(dirname "$COMMAND_FILE")" ]; } \
+    || die "Cannot write to $APP_DIR, $BIN_DIR or $(dirname "$COMMAND_FILE"). Nothing was changed."
+  rc="$(rc_file)"
+  login=""
+  if [ -n "$rc" ] && [ "$(basename "${SHELL:-sh}")" = bash ] && [ "$(uname)" = Darwin ] && [ -f "$HOME/.bashrc" ]; then
+    rc="$HOME/.bashrc"
+    login="$(bash_login_file)"; login="${login:-$HOME/.bash_profile}"
+  fi
+  if [ -n "$rc" ]; then
+    for f in "$rc" "$login"; do
+      [ -n "$f" ] || continue
+      for pair in "$BEGIN|$END" "$BEGIN2|$END2"; do
+        if [ "$(block_state "$f" "${pair%%|*}" "${pair#*|}")" = broken ]; then
+          die "$f has damaged claude session dashboard markers (a missing, repeated, out of order or edited start/end line). Fix or remove those lines by hand, then run setup again. Nothing was changed."
+        fi
+      done
+    done
+  fi
+
+  # ---- 1. The dashboard: from this clone, or downloaded when piped from curl
   src=""
-  if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "$(dirname "${BASH_SOURCE[0]}")/sessions_tui.py" ]; then
+  if [ -f "${BASH_SOURCE[0]:-/nonexistent}" ] && [ -f "$(dirname "${BASH_SOURCE[0]}")/sessions_tui.py" ]; then
     src="$(dirname "${BASH_SOURCE[0]}")/sessions_tui.py"
   fi
   tmp="$(mktemp)"
-  if [ -n "$src" ]; then cp "$src" "$tmp"; else curl -fsSL "$REPO_RAW/sessions_tui.py" -o "$tmp"; fi
-  "$py" "$tmp" --version >/dev/null || die "The dashboard file did not run. Nothing was installed."
+  if [ -n "$src" ]; then
+    cp "$src" "$tmp"
+  elif ! curl -fsSL "$REPO_RAW/sessions_tui.py" -o "$tmp"; then
+    rm -f "$tmp"; die "Download failed. Nothing was installed."
+  fi
+  "$py" "$tmp" --version >/dev/null || { rm -f "$tmp"; die "The dashboard file did not run. Nothing was installed."; }
   cp "$tmp" "$APP_DIR/sessions_tui.py"; rm -f "$tmp"
   chmod 755 "$APP_DIR/sessions_tui.py"
   say "Dashboard: $APP_DIR/sessions_tui.py"
 
-  # 2. Standalone command
-  printf -v q_py '%q' "$py"; printf -v q_app '%q' "$APP_DIR/sessions_tui.py"
-  if [ -e "$BIN" ] && ! grep -qF "$MARK" "$BIN"; then
-    die "$BIN already exists and is not ours. Move it away and run setup again."
-  fi
-  printf '#!/usr/bin/env bash\n# %s\nexec %s %s "$@"\n' "$MARK" "$q_py" "$q_app" > "$BIN"
+  # ---- 2. Standalone command
+  {
+    printf '#!/usr/bin/env bash\n# %s\n' "$MARK"
+    if [ -n "$CUSTOM_DIR" ]; then
+      printf '# %s-dir: %s\n' "$MARK" "$CLAUDE_DIR"
+      printf '[ -n "${CLAUDE_CONFIG_DIR:-}" ] || export CLAUDE_CONFIG_DIR=%s\n' "$(q_sh "$CLAUDE_DIR")"
+    fi
+    printf 'exec %s %s "$@"\n' "$(q_sh "$py")" "$(q_sh "$APP_DIR/sessions_tui.py")"
+  } > "$BIN"
   chmod 755 "$BIN"
   say "Command: $BIN"
 
-  # 3. /session inside Claude Code (only runs when you type it)
+  # ---- 3. /session inside Claude Code (only runs when you type it)
   if [ -f "$COMMAND_FILE" ] && ! grep -qF "$MARK" "$COMMAND_FILE"; then
     warn "$COMMAND_FILE already exists and is not ours. Skipped /session."
+  elif printf '%s' "$BIN" | grep -q '["$`\\]'; then
+    warn "Skipped /session: $BIN has a quote, dollar, backtick or backslash in it."
   else
     cat > "$COMMAND_FILE" <<CMD
 ---
@@ -104,50 +223,88 @@ CMD
     say "Slash command: /session"
   fi
 
-  # 4. claude --session
-  rc="$(rc_file)"
+  # ---- 4. claude --session
   if [ -z "$rc" ]; then
-    warn "Unknown shell. Use $BIN instead of claude --session."
+    warn "Unknown shell. Use claude-sessions instead of claude --session."
+  elif ! writable "$rc" || { [ -n "$login" ] && ! writable "$login"; }; then
+    warn "Cannot write to $rc. Use claude-sessions instead of claude --session."
+  elif [ -f "$rc" ] && awk -v b="$BEGIN" -v e="$END" '$0==b{s=1} !s{print} $0==e{s=0}' "$rc" \
+        | grep -qE '^[[:space:]]*(function[[:space:]]+claude([[:space:]]|\(|$)|claude[[:space:]]*\(\))'; then
+    warn "$rc already defines a claude function, so it was left alone. Use claude-sessions instead of claude --session."
   else
     mkdir -p "$(dirname "$rc")"
-    if grep -qE '^[[:space:]]*alias claude=' "$rc" 2>/dev/null; then
-      warn "$rc has an alias named claude, which hides claude --session. Use claude-sessions instead."
-    else
-      backup "$rc"; touch "$rc"; strip_block "$rc"
-      if [ -s "$rc" ] && [ -n "$(tail -c1 "$rc")" ]; then echo >> "$rc"; fi
-      if [ "$(basename "$SHELL")" = fish ]; then
-        cat >> "$rc" <<RC
+    backup "$rc"; touch "$rc"; strip_block "$rc" "$BEGIN" "$END"
+    if [ -s "$rc" ] && [ -n "$(tail -c1 "$rc")" ]; then echo >> "$rc"; fi
+    q_bin="$(q_sh "$BIN")"
+    if [ "$(basename "${SHELL:-sh}")" = fish ]; then
+      cat >> "$rc" <<RC
 $BEGIN
-function claude
-  if contains -- "\$argv[1]" --session --sessions
-    "$BIN" \$argv[2..-1]
-  else
-    command claude \$argv
+if not functions -q claude
+  function claude
+    if contains -- "\$argv[1]" --session --sessions
+      $(q_fish "$BIN") \$argv[2..-1]
+    else
+      command claude \$argv
+    end
   end
 end
 $END
 RC
-      else
-        cat >> "$rc" <<RC
+    else
+      cat >> "$rc" <<RC
 $BEGIN
-claude() {
-  if [ "\${1:-}" = "--session" ] || [ "\${1:-}" = "--sessions" ]; then
-    shift
-    "$BIN" "\$@"
-  else
-    command claude "\$@"
-  fi
-}
+__cs_kind="\$(type -t claude 2>/dev/null || whence -w claude 2>/dev/null || true)"
+case "\$__cs_kind" in
+  *function*|*alias*) ;;  # your own claude function or alias stays as it is: use claude-sessions
+  *)
+    function claude {
+      if [ "\${1:-}" = "--session" ] || [ "\${1:-}" = "--sessions" ]; then
+        shift
+        $q_bin "\$@"
+      else
+        command claude "\$@"
+      fi
+    }
+    ;;
+esac
+unset __cs_kind
 $END
 RC
-      fi
-      say "Shell function added to $rc (backup saved next to it)"
+    fi
+    say "Shell function added to $rc (original saved as $rc.claude-sessions.bak)"
+    fn_ok=1
+    # bash on macOS runs login shells, which only read .bashrc when a login file asks for it
+    if [ -n "$login" ] && ! grep -qE '^[^#]*(\.|source)[[:space:]]+[^#]*bashrc' "$login" 2>/dev/null \
+        && [ "$(block_state "$login" "$BEGIN2" "$END2")" = none ]; then
+      backup "$login"; touch "$login"
+      if [ -s "$login" ] && [ -n "$(tail -c1 "$login")" ]; then echo >> "$login"; fi
+      cat >> "$login" <<RC
+$BEGIN2
+[ -f "\$HOME/.bashrc" ] && . "\$HOME/.bashrc"
+$END2
+RC
+      say "Login shells now read .bashrc too ($login)"
     fi
   fi
 
-  printf '\n  Done. Open a new terminal, then run:  claude --session\n'
+  case ":$PATH:" in
+    *":$BIN_DIR:"*) ;;
+    *) warn "$BIN_DIR is not on your PATH. Add it, or run $BIN directly." ;;
+  esac
+  printf '\n  Done. Open a new terminal, then run:  '
+  if [ -n "$fn_ok" ]; then
+    printf 'claude --session\n  (or claude-sessions; if you have your own claude alias, only claude-sessions works)\n'
+  else
+    printf 'claude-sessions\n'
+  fi
   printf '  Inside Claude Code (restart it first):  /session\n\n'
 }
+
+if [ -n "${CLAUDE_CONFIG_DIR:-}" ]; then
+  CLAUDE_DIR="$(resolve_dir "$CLAUDE_CONFIG_DIR")"; CUSTOM_DIR=1
+else
+  CLAUDE_DIR="$HOME/.claude"
+fi
 
 case "${1:-}" in
   "")          install ;;
