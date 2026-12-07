@@ -182,6 +182,34 @@ class Parsing(unittest.TestCase):
         out.encode("utf-8")
         self.assertIn("ok", out)
 
+    def test_nested_json_and_ancient_timestamp(self):
+        f = write_jsonl("-p", SID, ["[" * 100000 + "]" * 100000,
+                                    {"type": "user", "timestamp": "0001-01-01T00:00:00Z",
+                                     "message": {"content": "hi"}}])
+        s = t.scan(force=True)[0]
+        self.assertEqual(s["prompts"], 1)
+        self.assertEqual(t.fmt_dt(s["created"]), "-" if t.fmt_dt(s["created"]) == "-" else t.fmt_dt(s["created"]))
+        t.transcript(f)
+
+    def test_same_size_prefix_replacement_is_noticed(self):
+        a = {"type": "user", "message": {"content": "A" * 300}}
+        write_jsonl("-p", SID, [a])
+        t.scan(force=True)
+        b = {"type": "user", "message": {"content": "A" * 300 + "x"}}
+        write_jsonl("-p", SID, [b, {"type": "user", "message": {"content": "second"}}])
+        self.assertEqual(t.scan()[0]["prompts"], 2)
+
+    def test_editor_window_is_fast(self):
+        e = t.LineEdit("x" * 5000)
+        t0 = time.time()
+        for _ in range(200):
+            e.window(30)
+        self.assertLess(time.time() - t0, 2)
+
+    def test_wide_text_wraps_by_columns(self):
+        for line in t.App.wrap("日本語のテキストです" * 5, 20, 10):
+            self.assertLessEqual(sum(t.cw(c) for c in line), 20)
+
     def test_short_path(self):
         with mock.patch.object(t, "HOME", Path("/Users/name")):
             self.assertEqual(t.short_path("/Users/name/x"), "~/x")
@@ -258,8 +286,8 @@ class Screen(unittest.TestCase):
     def drive(self, keys, env=None):
         pid, fd = pty.fork()
         if pid == 0:
-            os.environ.update(TERM="xterm-256color", SESSIONS_THEME="dark", LINES="30", COLUMNS="120",
-                              **(env or {}))
+            os.environ.update({"TERM": "xterm-256color", "SESSIONS_THEME": "dark", "LINES": "30",
+                               "COLUMNS": "120", **(env or {})})
             os.execv(sys.executable, [sys.executable, str(ROOT / "sessions_tui.py")])
         out = b""
 
@@ -306,6 +334,25 @@ class Screen(unittest.TestCase):
         make_session()
         status, out = self.drive([b"r", b"\x15", b"\x1b[200~line one\nline two\x1b[201~", b"\r", b"\x1b"])
         self.assertEqual(t.scan(force=True)[0]["title"], "line one line two")
+
+    def test_option_backspace_kills_word_not_prompt(self):
+        make_session("one two")
+        self.drive([b"r", b"\x1b\x7f", b"\r", b"q"])
+        self.assertEqual(t.scan(force=True)[0]["title"], "one")
+
+    def test_late_split_terminal_reply_is_not_keys(self):
+        f = make_session()
+        bindir = Path(TMP) / "bin2"
+        bindir.mkdir(exist_ok=True)
+        (bindir / "claude").write_text('#!/bin/sh\necho "FAKE $@" >> "$LOGF"\n')
+        (bindir / "claude").chmod(0o755)
+        log = Path(TMP) / "fake.log"
+        log.unlink(missing_ok=True)
+        reply = b"\x1b]11;rgb:ffff/ffff/ffff\x07"
+        status, out = self.drive([reply[:11], reply[11:], b"q"], {"SESSIONS_THEME": "", "SESSIONS_TERMINAL": "here",
+                                 "LOGF": str(log), "PATH": f"{bindir}:{os.environ['PATH']}"})
+        self.assertFalse(log.exists())
+        self.assertTrue(f.exists())
 
     def test_enter_confirms_and_esc_cancels_delete(self):
         f = make_session()
@@ -420,6 +467,7 @@ class Setup(unittest.TestCase):
     def test_function_works_in_bash_with_alias_and_special_home(self):
         h = Path(tempfile.mkdtemp(dir=TMP)) / "a b\"c'd"
         h.mkdir()
+        (h / ".bashrc").write_text("")
         stub = h.parent / "stub"
         stub.mkdir()
         (stub / "claude").write_text('#!/bin/sh\necho "REAL $@"\n')

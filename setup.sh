@@ -82,7 +82,7 @@ strip_block() {
 }
 
 # One backup per file, of the original: re-running never piles up more.
-backup() { if [ -f "$1" ] && [ ! -e "$1.claude-sessions.bak" ]; then cp -p "$1" "$1.claude-sessions.bak"; fi; }
+backup() { if [ -f "$1" ] && [ ! -e "$1.claude-sessions.bak" ] && ! grep -qF "claude session dashboard" "$1"; then cp -p "$1" "$1.claude-sessions.bak"; fi; }
 
 writable() {  # a file we can write, or one we could create
   local f="$1"
@@ -142,7 +142,7 @@ find_python() {
 }
 
 install() {
-  local py src tmp rc q_bin f login pair fn_ok=""
+  local py src tmp rc q_bin f login pair fn_ok="" slash=""
   py="$(find_python || true)"
   [ -n "$py" ] || die "Python 3.8+ with curses is required (python3 not found)."
   say "Python: $py"
@@ -206,8 +206,10 @@ install() {
   # ---- 3. /session inside Claude Code (only runs when you type it)
   if [ -f "$COMMAND_FILE" ] && ! grep -qF "$MARK" "$COMMAND_FILE"; then
     warn "$COMMAND_FILE already exists and is not ours. Skipped /session."
+    slash=""
   elif printf '%s' "$BIN" | grep -q '["$`\\]'; then
     warn "Skipped /session: $BIN has a quote, dollar, backtick or backslash in it."
+    slash=""
   else
     cat > "$COMMAND_FILE" <<CMD
 ---
@@ -221,11 +223,14 @@ allowed-tools: Bash("$BIN" --launch)
 Repeat the line above to the user and stop. Do not use any tools.
 CMD
     say "Slash command: /session"
+    slash=1
   fi
 
   # ---- 4. claude --session
   if [ -z "$rc" ]; then
     warn "Unknown shell. Use claude-sessions instead of claude --session."
+  elif [ -d "$rc" ]; then
+    warn "$rc is a folder, not a file. Use claude-sessions instead of claude --session."
   elif ! writable "$rc" || { [ -n "$login" ] && ! writable "$login"; }; then
     warn "Cannot write to $rc. Use claude-sessions instead of claude --session."
   elif [ -f "$rc" ] && awk -v b="$BEGIN" -v e="$END" '$0==b{s=1} !s{print} $0==e{s=0}' "$rc" \
@@ -297,7 +302,8 @@ RC
   else
     printf 'claude-sessions\n'
   fi
-  printf '  Inside Claude Code (restart it first):  /session\n\n'
+  if [ -n "$slash" ]; then printf '  Inside Claude Code (restart it first):  /session\n'; fi
+  printf '\n'
 }
 
 if [ -n "${CLAUDE_CONFIG_DIR:-}" ]; then
@@ -309,5 +315,6 @@ fi
 case "${1:-}" in
   "")          install ;;
   --uninstall) uninstall ;;
+  -h|--help)   sed -n '2,4p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//' ;;
   *)           die "Unknown option: $1 (use --uninstall or nothing)" ;;
 esac

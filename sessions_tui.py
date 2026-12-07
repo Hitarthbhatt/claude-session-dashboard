@@ -70,6 +70,8 @@ def detect_light():
             termios.tcsetattr(fd, termios.TCSADRAIN, old)
         m = re.search(rb"rgb:([0-9a-fA-F]+)/([0-9a-fA-F]+)/([0-9a-fA-F]+)", buf)
         if not m:
+            global LATE_REPLY
+            LATE_REPLY = True
             return False
         r, g, b = (int(v, 16) / (16 ** len(v) - 1) for v in m.groups())
         return 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.5
@@ -79,7 +81,7 @@ def detect_light():
 
 HELP = """
   Navigation      ↑/↓ j/k   PgUp/PgDn   g/G top/bottom
-  Open            Enter     resume in a new terminal (cmux, tmux, Ghostty, iTerm, ...)
+  Open            Enter     resume in a new terminal
                   o         resume here, in this terminal (closes dashboard)
                   f         fork session into a new terminal
                   n         new Claude session in this session's folder
@@ -93,12 +95,19 @@ HELP = """
                   c         copy resume command to clipboard
   Filter          /         search (live)      Esc  clear search
                   p         cycle project      s    cycle sort
-                  R         full re-read from disk (list auto-refreshes every 2s)
+                  R         full re-read from disk (auto: 2s)
                   Esc / q   quit (Esc clears search first)
 """
 
 
 # ---------------------------------------------------------------- text utils
+LATE_REPLY = False  # the terminal did not answer the colour query in time
+PASTE_ON = False
+ASCII_ONLY = False  # set in main() when the terminal's encoding is not UTF-8
+ASCII_MAP = str.maketrans({"▌": "|", "✓": "v", "★": "*", "●": "*", "⏎": "Enter", "…": "~", "·": "-",
+                           "◆": "*", "⚠": "!", "✗": "x", "›": ">", "▍": "|", "↑": "^", "↓": "v", "→": "->"})
+
+
 def cw(c):
     if unicodedata.combining(c):
         return 0
@@ -151,6 +160,11 @@ def fmt_age(ts):
     if not ts:
         return "-"
     d = time.time() - ts
+    if d >= 86400 * 30:
+        try:
+            return datetime.fromtimestamp(ts).strftime("%b%d")
+        except (ValueError, OverflowError, OSError):
+            return "-"
     if d < 60:
         return "now"
     if d < 3600:
@@ -163,7 +177,10 @@ def fmt_age(ts):
 
 
 def fmt_dt(ts):
-    return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M") if ts else "-"
+    try:
+        return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M") if ts else "-"
+    except (ValueError, OverflowError, OSError):
+        return "-"
 
 
 def iso_ts(s):
@@ -230,6 +247,8 @@ def valid_info(i):
 def handle_line(info, line):
     try:
         d = json.loads(line)
+    except RecursionError:
+        return True  # absurdly nested: skip the line
     except ValueError:
         return False
     if not isinstance(d, dict):
@@ -270,6 +289,12 @@ def head_of(p, n):
         return f.read(n).hex()
 
 
+def tail_of(p, off):
+    with open(p, "rb") as f:
+        f.seek(max(0, off - 64))
+        return f.read(min(off, 64)).hex()
+
+
 def parse_file(p, info=None, offset=0):
     """Parse from byte offset, continuing a previous info. Returns (info, new_offset)."""
     info = dict(info) if info else new_info(p)
@@ -293,7 +318,7 @@ def transcript(path):
         for line in f:
             try:
                 d = json.loads(line)
-            except ValueError:
+            except (ValueError, RecursionError):
                 continue
             if not isinstance(d, dict) or d.get("isSidechain") or d.get("isMeta"):
                 continue
@@ -388,20 +413,22 @@ def scan(progress=None, force=False):
             c = cache["files"].get(key)
             ok = (isinstance(c, dict) and valid_info(c.get("info")) and type(c.get("off")) is int
                   and isinstance(c.get("mtime"), (int, float)) and type(c.get("size")) is int
-                  and isinstance(c.get("head"), str))
+                  and isinstance(c.get("head"), str) and isinstance(c.get("tail"), str))
             if ok and c["mtime"] == st.st_mtime and c["size"] == st.st_size:
-                info, off, head = c["info"], c["off"], c["head"]
+                info, off, head, tail = c["info"], c["off"], c["head"], c["tail"]
             else:
                 if progress:
                     progress(i + 1, len(files))
-                if ok and 0 <= c["off"] <= st.st_size and head_of(p, len(c["head"]) // 2) == c["head"]:
+                if ok and 0 <= c["off"] <= st.st_size and head_of(p, len(c["head"]) // 2) == c["head"] \
+                        and tail_of(p, c["off"]) == c["tail"]:
                     info, off = parse_file(p, c["info"], c["off"])  # only new lines
                 else:
                     info, off = parse_file(p)
-                head = head_of(p, min(off, 256))
+                head, tail = head_of(p, min(off, 256)), tail_of(p, off)
         except (OSError, ValueError):
             continue
-        new_files[key] = {"mtime": st.st_mtime, "size": st.st_size, "off": off, "head": head, "info": info}
+        new_files[key] = {"mtime": st.st_mtime, "size": st.st_size, "off": off, "head": head, "tail": tail,
+                             "info": info}
         s = dict(info)
         s["size"] = st.st_size
         s["updated"] = st.st_mtime
@@ -671,7 +698,9 @@ class LineEdit:
     def window(self, room):
         """Visible slice and cursor column when only `room` columns fit."""
         start = 0
-        while sum(map(cw, self.buf[start:self.pos])) > room - 1:
+        total = sum(map(cw, self.buf[:self.pos]))
+        while total > room - 1 and start < self.pos:
+            total -= cw(self.buf[start])
             start += 1
         out, used = [], 0
         for c in self.buf[start:]:
@@ -714,6 +743,7 @@ class App:
         self.bad = False
         self.exec_after = None
         self.pasted = ""
+        self.started = time.time()
 
     def note(self, msg, bad=False):
         self.status, self.bad = msg, bad
@@ -724,6 +754,8 @@ class App:
         if y < 0 or y >= h or x >= w:
             return 0
         t = trunc(s, w - x - (1 if y == h - 1 else 0))
+        if ASCII_ONLY:
+            t = t.translate(ASCII_MAP).encode("ascii", "replace").decode()
         try:
             self.scr.addstr(y, x, t, attr)
         except UnicodeError:  # e.g. LC_ALL=C: fall back to plain ASCII
@@ -886,7 +918,8 @@ class App:
         right += [("sort ", C["muted"]), (SORTS[self.sort], C["text"] | curses.A_BOLD), ("   ", 0),
                   ("project ", C["muted"]), (self.project or "all", C["text"] | curses.A_BOLD)]
         rw = sum(len(t) for t, _ in right)
-        if rw < w - 40:
+        left_end = 1 + 2 + len("Claude Sessions") + len("   " + count + " · " + fmt_size(total) + " · auto-refresh")
+        if rw < w - 40 and w - rw - 2 >= left_end + 2:
             self.puts(0, w - rw - 2, right)
 
         # ---- column layout
@@ -1047,7 +1080,17 @@ class App:
 
     @staticmethod
     def wrap(text, width, max_lines):
-        out = textwrap.wrap(" ".join(clean(text).split()), max(10, width)) or [""]
+        width = max(10, width)
+        out = []
+        for line in textwrap.wrap(" ".join(clean(text).split()), width) or [""]:
+            cur, w = "", 0
+            for c in line:  # wide (CJK) characters take two columns
+                if w + cw(c) > width:
+                    out.append(cur)
+                    cur, w = "", 0
+                cur += c
+                w += cw(c)
+            out.append(cur)
         if len(out) > max_lines:
             out = out[:max_lines]
             out[-1] = trunc(out[-1] + " …", width)
@@ -1123,16 +1166,21 @@ class App:
         their text is mistaken for key presses; a paste is left in self.pasted."""
         seq = ""
         self.pasted = ""
-        self.scr.timeout(25)
+        # a terminal reply that is still on its way after startup may arrive late: wait longer
+        late = LATE_REPLY and time.time() - self.started < 3
+        self.scr.timeout(300 if late else 25)
         try:
             while len(seq) < 8:
                 ch = self.scr.get_wch()
                 if not isinstance(ch, str):
+                    if ch == curses.KEY_BACKSPACE and not seq:
+                        seq = "\x7f"  # Option+Backspace
                     break
                 seq += ch
-                if seq[0] in "]P^_X":  # OSC, DCS, ...: runs to BEL or Esc \
+                self.scr.timeout(150)  # the rest of a split sequence
+                if seq[0] in "]P^_X":  # OSC, DCS, ...: runs to BEL or Esc \, however slowly
                     while len(seq) < 256 and not (seq.endswith("\x07") or seq.endswith("\x1b\\")):
-                        more = self._next(50)
+                        more = self._next(1000)
                         if not more:
                             break
                         seq += more
@@ -1208,6 +1256,8 @@ class App:
         with tempfile.NamedTemporaryFile("w", suffix=".md", encoding="utf-8") as f:
             f.write(text)
             f.flush()
+            if PASTE_ON:
+                os.write(1, b"\x1b[?2004l")
             curses.endwin()
             old = signal.signal(signal.SIGINT, signal.SIG_IGN)  # Ctrl+C belongs to less
             try:
@@ -1220,6 +1270,8 @@ class App:
                 pass
             finally:
                 signal.signal(signal.SIGINT, old)
+        if PASTE_ON:
+            os.write(1, b"\x1b[?2004h")
         self.scr.clearok(True)
         self.scr.refresh()
         curses.flushinp()
@@ -1412,8 +1464,9 @@ class App:
                 self.toggle_pin(s["id"])
                 self.refilter(keep=s["path"])
             elif ch == "r" and s:
-                t = self.ask("rename", s["custom_title"] or s["ai_title"] or s["first"] or "")
-                if t and t.strip():
+                init = s["custom_title"] or s["ai_title"] or s["first"] or ""
+                t = self.ask("rename", init)
+                if t and t.strip() and t.strip() != clean(init).strip():
                     try:
                         rename_session(s, t.strip())
                     except Exception as e:
@@ -1520,9 +1573,11 @@ def main():
     if "--launch" in args:
         launch()
         return
+    global ASCII_ONLY
     try:
         locale.setlocale(locale.LC_ALL, "")
-    except locale.Error:
+        ASCII_ONLY = locale.nl_langinfo(locale.CODESET).upper().replace("-", "") != "UTF8"
+    except (locale.Error, AttributeError, ValueError):
         pass
     if "--list" in args or not (sys.stdin.isatty() and sys.stdout.isatty()):
         try:
@@ -1531,7 +1586,7 @@ def main():
         except BrokenPipeError:  # e.g. piped to head
             os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
         return
-    signal.signal(signal.SIGHUP, signal.SIG_DFL)  # closing the tab always ends the process
+    signal.signal(signal.SIGHUP, lambda *a: sys.exit(129))  # closing the tab ends the process, tidily
     signal.signal(signal.SIGTERM, lambda *a: sys.exit(143))  # let curses restore the terminal
     os.environ.setdefault("ESCDELAY", "25")
     global LIGHT
@@ -1554,6 +1609,8 @@ def main():
         signal.signal(signal.SIGTSTP, on_stop)
         signal.signal(signal.SIGCONT, on_cont)
         if paste:
+            global PASTE_ON
+            PASTE_ON = True
             os.write(1, b"\x1b[?2004h")  # bracketed paste: pasted text arrives marked as a paste
         try:
             app.run()
