@@ -26,17 +26,36 @@ def tearDownModule():
     shutil.rmtree(TMP, ignore_errors=True)
 
 
-def make_session(text="hello world"):
-    d = t.PROJECTS / "-tmp"
-    (d / SID).mkdir(parents=True, exist_ok=True)
+def make_session(text="hello world", sid=SID, project="-tmp", raw=None, age=3600):
+    d = t.PROJECTS / project
+    (d / sid).mkdir(parents=True, exist_ok=True)
     (d / "memory").mkdir(exist_ok=True)
-    f = d / f"{SID}.jsonl"
-    f.write_text(json.dumps({"type": "user", "message": {"content": text}, "cwd": TMP,
-                             "timestamp": "2026-01-01T10:00:00Z"}, separators=(",", ":")) + "\n")
+    f = d / f"{sid}.jsonl"
+    if raw is None:
+        raw = json.dumps({"type": "user", "message": {"content": text}, "cwd": TMP,
+                          "timestamp": "2026-01-01T10:00:00Z"}, separators=(",", ":")) + "\n"
+    f.write_text(raw)
+    if age:
+        old = time.time() - age
+        os.utime(f, (old, old))
     return f
 
 
-class Sessions(unittest.TestCase):
+def uid(n):
+    return f"{n:08d}-2222-3333-4444-555555555555"
+
+
+def wipe():
+    shutil.rmtree(t.PROJECTS, ignore_errors=True)
+    shutil.rmtree(t.APP, ignore_errors=True)
+
+
+class Clean(unittest.TestCase):
+    def setUp(self):
+        wipe()
+
+
+class Sessions(Clean):
     def test_rename_then_delete(self):
         f = make_session()
         s = t.scan()[0]
@@ -92,12 +111,12 @@ class Terminals(unittest.TestCase):
         self.assertFalse(os.path.exists(script))
 
 
-class Screen(unittest.TestCase):
+class Screen(Clean):
     def drive(self, keys, env=None):
         pid, fd = pty.fork()
         if pid == 0:
             os.environ.update(TERM="xterm-256color", SESSIONS_THEME="dark", LINES="30", COLUMNS="120",
-                              **(env or {}))
+                              HOME=TMP, **(env or {}))
             os.execv(sys.executable, [sys.executable, str(ROOT / "sessions_tui.py")])
         out = b""
 
@@ -143,6 +162,241 @@ class Screen(unittest.TestCase):
                                            "PATH": f"{bindir}:{os.environ['PATH']}"})
         self.assertEqual(status, 0)
         self.assertIn(f"FAKE --resume {SID}".encode(), out)
+
+
+LIVE_SAFE = {"SESSIONS_TERMINAL": "here"}
+
+
+class DataSafety(Clean):
+    def test_pasted_text_never_deletes(self):
+        for n in range(3):
+            make_session(f"p{n}", uid(n))
+        for keys in ([b"\x1b[200~add tests\n\x1b[201~", b"q"],   # bracketed paste
+                     [b"add tests\n", b"q"],                     # no bracketed paste support
+                     [b"a", b"d\r\r\r", b"q"]):                  # confirm answered too fast
+            status, out = Screen.drive(self, keys)
+            self.assertEqual(len(t.scan()), 3, keys)
+
+    def test_paste_into_rename_is_one_line(self):
+        make_session("first")
+        status, out = Screen.drive(self, [b"r", b"\x1b[200~one\ntwo\n\x1b[201~", b"\r", b"q"])
+        self.assertEqual(t.scan()[0]["title"], "firstone two")
+
+    def test_real_conversations_are_not_empty(self):
+        lines = {
+            uid(1): json.dumps({"type": "user", "message": {"content": "<command-name>/x</command-name>"}}) + "\n",
+            uid(2): json.dumps({"type": "user", "message": {"content": [{"type": "image"}]}}) + "\n",
+            uid(3): json.dumps({"type": "user", "message": {"content": "hi"}}),  # no newline at the end
+            uid(4): json.dumps({"type": "user", "message": {"content": [
+                {"type": "tool_result", "content": "x"}, {"type": "text", "text": "hello"}]}}) + "\n",
+            uid(5): '{"type": "assistant", "message": {"content": "a"}}\n',
+            uid(6): "not json at all\n",
+        }
+        for sid, raw in lines.items():
+            make_session(raw=raw, sid=sid)
+        make_session(raw='{"type":"summary"}\n', sid=uid(7))
+        by_id = {s["id"]: s for s in t.scan()}
+        for n in range(1, 7):
+            self.assertFalse(t.is_empty(by_id[uid(n)]), n)
+        self.assertTrue(t.is_empty(by_id[uid(7)]))
+
+    def test_delete_acts_on_visible_marks_only(self):
+        make_session("alpha keep", uid(1))
+        make_session("beta delete", uid(2))
+        # a (mark all), search "beta" (hides alpha), Enter, then d + Enter + wait
+        status, out = Screen.drive(self, [b"a", b"/", b"beta", b"\r", b"d", b"\r", b"q"], LIVE_SAFE)
+        left = {s["id"] for s in t.scan()}
+        self.assertEqual(left, {uid(1)})
+
+    def test_hidden_marks_are_never_deleted_by_d(self):
+        make_session("alpha", uid(1))
+        make_session("beta", uid(2))
+        Screen.drive(self, [b"a", b"/", b"zzz", b"\r", b"d", b"\r", b"q"], LIVE_SAFE)
+        self.assertEqual(len(t.scan()), 2)
+
+    def test_same_id_in_two_projects(self):
+        a = make_session("one", SID, "-a")
+        b = make_session("two", SID, "-b")
+        s = t.scan()
+        self.assertEqual(len(s), 2)
+        Screen.drive(self, [b"j", b" ", b"d", b"\r", b"q"])
+        self.assertEqual(sum(f.exists() for f in (a, b)), 1)
+
+    def test_empty_list_keys_do_not_crash(self):
+        status, out = Screen.drive(self, [b"j", b"\x1b[B", b"\x1b[6~", b"G", b"d", b"r", b"v", b"?", b"x", b"q"])
+        self.assertEqual(status, 0, out[-1500:])
+
+    def test_odd_lines_do_not_stop_the_scan(self):
+        raw = "\n".join([
+            "[1,2]", "42", "null", '"str"', '{"type":"user","message":"text"}',
+            '{"type":"user","message":["a"],"cwd":5,"gitBranch":7,"timestamp":null}',
+            '{"type":"user","message":{"content":[{"type":"text","text":null}]}}',
+            '{"type":"custom-title","customTitle":5}', '{"type": "user", "message": {"content": "real"}, "cwd": "/x"}',
+            "\xff\xfe broken", ""])
+        make_session(raw=raw)
+        s = t.scan()
+        self.assertEqual((s[0]["prompts"], s[0]["title"], s[0]["cwd"]), (1, "real", "/x"))
+
+    def test_bad_files_are_skipped(self):
+        make_session("ok")
+        bad = t.PROJECTS / "-tmp" / uid(9)
+        bad.with_suffix(".jsonl").mkdir()                       # a folder named *.jsonl
+        (t.PROJECTS / "-tmp" / "notauuid.jsonl").write_text("{}")  # non-UUID name
+        os.symlink("loop.jsonl", t.PROJECTS / "-tmp" / f"{uid(8)}.jsonl")  # dangling link
+        self.assertEqual([s["title"] for s in t.scan()], ["ok"])
+
+    def test_wrong_shaped_cache_and_state(self):
+        make_session("ok")
+        t.APP.mkdir(parents=True, exist_ok=True)
+        for raw in ('[]', '{"v": 4, "files": []}', '{"v": 4, "files": {"x": 1}}', '{"pinned": 5}', 'null'):
+            t.CACHE.write_text(raw)
+            t.STATE.write_text(raw)
+            self.assertEqual(len(t.scan()), 1)
+            self.assertEqual(t.load_state(), {"pinned": []})
+
+    def test_cache_is_private(self):
+        make_session("ok")
+        t.scan()
+        self.assertEqual(os.stat(t.CACHE).st_mode & 0o777, 0o600)
+
+    def test_replaced_larger_file_is_reread(self):
+        f = make_session("old title here")
+        self.assertEqual(t.scan()[0]["title"], "old title here")
+        make_session(raw=json.dumps({"type": "user", "message": {"content": "brand new"}, "cwd": TMP}) + "\n" * 3
+                     + json.dumps({"type": "user", "message": {"content": "second"}}) + "\n")
+        self.assertEqual(t.scan()[0]["title"], "brand new")
+
+    def test_rename_does_not_split_half_written_line(self):
+        f = make_session(age=0)
+        with open(f, "a") as fh:
+            fh.write('{"type":"user","mess')
+        s = t.scan()[0]
+        with self.assertRaises(RuntimeError):
+            t.rename_session(s, "x")
+        self.assertTrue(f.read_text().endswith('"mess'))
+
+    def test_rename_keeps_modified_time_and_missing_file_errors(self):
+        f = make_session()
+        before = os.stat(f).st_mtime
+        t.rename_session(t.scan()[0], "named")
+        self.assertEqual(os.stat(f).st_mtime, before)
+        f.unlink()
+        with self.assertRaises(OSError):
+            t.rename_session({"path": str(f), "id": SID}, "x")
+
+    def test_transcript_with_odd_fields_and_escapes(self):
+        raw = "\n".join([
+            '{"type":"user","timestamp":null,"message":{"content":"hi \\u001b[31mred \\ud800"}}',
+            '{"type":"assistant","message":"just a string"}',
+            '{"type":"assistant","message":{"content":[{"type":"text","text":null},"x",{"type":"tool_use","name":null}]}}',
+            ""])
+        f = make_session(raw=raw)
+        out = t.transcript(f)
+        self.assertNotIn("\x1b", out)
+        out.encode("utf-8")  # no lone surrogates
+
+    def test_export_never_overwrites(self):
+        make_session("same title")
+        status, out = Screen.drive(self, [b"x", b"x", b"q"])
+        files = [p for p in Path(TMP).glob("claude-session-*.md")]
+        self.assertEqual(len(files), 2)
+
+    def test_list_is_clean_and_survives_closed_pipe(self):
+        make_session("evil \x1b]0;pwned\x07 title")
+        out = subprocess.run([sys.executable, str(ROOT / "sessions_tui.py"), "--list"], capture_output=True,
+                             text=True, env=dict(os.environ, HOME=TMP)).stdout
+        self.assertNotIn("\x1b", out)
+        self.assertNotIn("\x07", out)
+
+    def test_short_path_only_matches_whole_folders(self):
+        with mock.patch.object(t, "HOME", Path("/Users/name")):
+            self.assertEqual(t.short_path("/Users/name2/x"), "/Users/name2/x")
+            self.assertEqual(t.short_path("/Users/name/x"), "~/x")
+            self.assertEqual(t.short_path("/Users/name"), "~")
+
+
+class OpenSafety(Clean):
+    def test_launcher_for_other_shells(self):
+        for shell in ("/bin/sh", "/usr/bin/tcsh", "/nonexistent/fish", ""):
+            d = Path(TMP) / "w"
+            d.mkdir(exist_ok=True)
+            with mock.patch.dict(os.environ, {"SHELL": shell}):
+                script = t.write_launcher("pwd > out2.txt", str(d))
+            body = Path(script).read_text()
+            subprocess.run(["/bin/sh", "-n", script], check=True)
+            os.unlink(script)
+            self.assertIn("cd ", body)
+
+    def test_config_dir_is_passed_to_new_terminals(self):
+        self.assertIn(f"CLAUDE_CONFIG_DIR={t.CLAUDE_DIR}", t.resume_cmd(["claude", "--resume", SID]))
+
+    def test_tmux_names_cannot_expand_formats(self):
+        self.assertEqual(t.tmux_text("a#(touch x)"), "a##(touch x)")
+
+    def test_cmux_timeout_falls_through(self):
+        def slow(*a, **k):
+            raise t.subprocess.TimeoutExpired("cmux", 4)
+        with mock.patch.object(t, "available_terminals", return_value=["cmux"]), \
+                mock.patch.object(t.subprocess, "run", slow):
+            self.assertIsNone(t.open_new_terminal("x", TMP, "t"))
+
+
+class Setup(unittest.TestCase):
+    def run_setup(self, home, *args, shell="/bin/bash", extra=None):
+        env = dict(os.environ, HOME=str(home), SHELL=shell, CLAUDE_CONFIG_DIR=str(home / ".claude"))
+        env.update(extra or {})
+        return subprocess.run(["bash", str(ROOT / "setup.sh"), *args], env=env, capture_output=True, text=True)
+
+    def test_broken_markers_change_nothing(self):
+        for text in (f"keep1\n{'# >>> claude session dashboard >>>'}\nkeep2\n{'# <<< claude session dashboard <<< '}\nkeep3\n",
+                     "keep\n# <<< claude session dashboard <<<\nmid\n# >>> claude session dashboard >>>\n"):
+            home = Path(tempfile.mkdtemp(dir=TMP))
+            rc = home / ".bashrc"
+            rc.write_text(text)
+            for args in ((), ("--uninstall",)):
+                r = self.run_setup(home, *args)
+                self.assertEqual(rc.read_text(), text, r.stdout + r.stderr)
+            self.assertFalse((home / ".local/bin/claude-sessions").exists())
+
+    def test_install_rerun_uninstall(self):
+        home = Path(tempfile.mkdtemp(dir=TMP))
+        (home / ".profile").write_text("echo profile\n")
+        for _ in range(2):
+            r = self.run_setup(home)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse((home / ".bash_profile").exists())
+        self.assertIn("bashrc", (home / ".profile").read_text())
+        self.assertEqual((home / ".bashrc").read_text().count("# >>> claude session dashboard >>>"), 1)
+        self.assertEqual(len(list(home.glob(".profile.*"))), 1)  # one backup, not one per run
+        r = self.run_setup(home, "--uninstall")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual((home / ".profile").read_text(), "echo profile\n")
+        self.assertEqual((home / ".bashrc").read_text(), "")
+        self.assertFalse((home / ".local/bin/claude-sessions").exists())
+
+    def test_alias_and_function_survive(self):
+        home = Path(tempfile.mkdtemp(dir=TMP))
+        bindir = home / "stub"
+        bindir.mkdir()
+        (bindir / "claude").write_text('#!/bin/sh\necho "REAL $@"\n')
+        (bindir / "claude").chmod(0o755)
+        (home / "a.sh").write_text("alias claude='claude --extra'\n")
+        (home / ".bashrc").write_text(". ~/a.sh\n")
+        extra = {"PATH": f"{bindir}:{os.environ['PATH']}"}
+        self.assertEqual(self.run_setup(home, extra=extra).returncode, 0)
+        r = subprocess.run(["bash", "-ic", "claude hello"], env=dict(os.environ, HOME=str(home), **extra),
+                           capture_output=True, text=True)
+        self.assertIn("REAL --extra hello", r.stdout, r.stderr)
+        (home / ".bashrc").write_text("claude() { echo MINE; }\n")
+        r = self.run_setup(home, extra=extra)
+        self.assertEqual((home / ".bashrc").read_text(), "claude() { echo MINE; }\n")
+        self.assertIn("claude function", r.stdout)
+
+    def test_custom_config_dir_is_remembered(self):
+        home = Path(tempfile.mkdtemp(dir=TMP))
+        self.assertEqual(self.run_setup(home, extra={"CLAUDE_CONFIG_DIR": str(home / "cfg dir")}).returncode, 0)
+        self.assertIn(str(home / "cfg dir"), (home / ".local/bin/claude-sessions").read_text())
+        self.assertTrue((home / "cfg dir/session-dashboard/sessions_tui.py").exists())
 
 
 if __name__ == "__main__":
