@@ -102,6 +102,22 @@ class Parsing(unittest.TestCase):
         self.assertEqual((s["prompts"], s["msgs"]), (1, 1))
         self.assertEqual(self.one([{"type": "file-history-snapshot"}])["msgs"], 0)
 
+    def test_unreadable_content_is_not_empty(self):
+        msg = '{"type":"user","message":{"content":"hi"}}'
+        for lines, kw in (([msg[:-5]], {}), ([msg[:-5]], {"newline": False}), (["\ufeff" + msg], {}),
+                          (['{"type":"user","x":' + "[" * 200000 + "]" * 200000 + "}"], {}),
+                          ([{"type": "queue-operation", "content": "hi"}], {}), ([{"type": "summary"}], {}),
+                          ([{"type": "ai-title", "aiTitle": "x"}], {})):
+            self.assertFalse(t.is_empty(self.one(lines, **kw)), str(lines)[:80])
+        for lines in ([], [{"type": "file-history-snapshot"}, {"type": "mode"}]):
+            self.assertTrue(t.is_empty(self.one(lines)))
+
+    def test_failed_folder_delete_keeps_the_conversation(self):
+        f = make_session()
+        with mock.patch.object(t.shutil, "rmtree", side_effect=OSError("no")):
+            self.assertRaises(OSError, t.delete_session, t.scan(force=True)[0])
+        self.assertTrue(f.exists())
+
     def test_only_uuid_names_and_bad_folders(self):
         write_jsonl("-p", SID, [{"type": "user", "message": {"content": "a"}}])
         write_jsonl("-p", "agent-abc", [{"type": "user", "message": {"content": "b"}}])
@@ -348,7 +364,8 @@ class Screen(unittest.TestCase):
         f.write_text("")
         os.utime(f, (1e9, 1e9))
         real = '{"type":"user","message":{"content":"real work"}}\n'
-        for keys in ([b"E", f, b"d", b"\r"], [b"E", b"d", f, b"\r"]):
+        refresh = lambda: time.sleep(2.5)
+        for keys in ([b"E", f, b"d", b"\r"], [b"E", b"d", f, b"\r"], [b"E", f, refresh, b"", b"d"]):
             f.write_text("")
             os.utime(f, (1e9, 1e9))
             self.drive([(lambda: f.write_text(real)) if k is f else k for k in keys] + [b"\x1b", b"q"])
@@ -359,6 +376,46 @@ class Screen(unittest.TestCase):
         for key in (b"r", b"d", b"?"):
             status, out = self.drive([key, signal.SIGTSTP, signal.SIGCONT, b"\x1b", b"q"])
             self.assertEqual(status, 0, out[-500:])
+
+    def test_unusual_characters_do_not_freeze_the_editor(self):
+        for key in (b"\t", b"\x07", "\u00a0".encode(), "\u3000".encode(), "\U0001f468\u200d\U0001f4bb".encode()):
+            make_session()
+            status, out = self.drive([b"r", key, b"X", b"\r", b"q"], {"LC_ALL": "en_US.UTF-8"})
+            self.assertEqual(status, 0, key)
+            self.assertTrue(t.scan(force=True)[0]["title"].endswith("X"), key)
+
+    def test_stalled_paste_never_confirms(self):
+        wait = lambda: time.sleep(0.5)
+        for keys in ([b"d", b"\x1b[200~yes", wait, b"\r", b"\x1b[201~"],
+                     [b"\x1b[200~hello ", wait, b"d", wait, b"\r", b"\x1b[201~"],
+                     [b"d", b"yes", b"\x1b"]):
+            f = make_session()
+            self.drive(keys + [b"\x1b", b"q"])
+            self.assertTrue(f.exists(), keys)
+
+    def test_session_used_while_asking_is_kept(self):
+        f = make_session()
+        os.utime(f, (1e9, 1e9))
+        more = '{"type":"user","message":{"content":"more"}}\n'
+        self.drive([b"d", lambda: f.write_text(f.read_text() + more), b"\r", b"q"])
+        self.assertTrue(f.exists())
+
+    def test_dumb_terminal_is_refused(self):
+        f = make_session()
+        status, out = self.drive([b"d", b"\r"], {"TERM": "dumb"})
+        self.assertIn(b"Can't use this terminal", out)
+        self.assertTrue(f.exists())
+
+    def test_held_enter_opens_one_window(self):
+        make_session()
+        bindir = Path(tempfile.mkdtemp(dir=TMP))
+        log = bindir / "log"
+        for name in ("claude", "tmux"):
+            (bindir / name).write_text(f'#!/bin/sh\necho {name} >> "{log}"\n')
+            (bindir / name).chmod(0o755)
+        self.drive([b"\r"] * 5 + [b"q"], {"TMUX": "x", "SESSIONS_TERMINAL": "tmux",
+                                          "PATH": f"{bindir}:{os.environ['PATH']}"})
+        self.assertEqual(log.read_text(), "tmux\n")
 
     def test_paste_into_rename_is_one_line(self):
         make_session()
@@ -458,6 +515,49 @@ class Setup(unittest.TestCase):
             self.assertFalse((h / ".local/bin/claude-sessions").exists())  # nothing half installed
             self.run_setup(h, "--uninstall")
             self.assertEqual((h / ".bashrc").read_text(), bad)
+
+    def test_bash_files_that_read_each_other_do_not_loop(self):
+        h = self.home()
+        stub = h.parent / "stub"
+        stub.mkdir()
+        (stub / "uname").write_text("#!/bin/sh\necho Darwin\n")
+        (stub / "uname").chmod(0o755)
+        (h / ".bashrc").write_text("source ~/.bash_profile\n")
+        (h / ".bash_profile").write_text("export FOO=1\n")
+        e = self.env(h)
+        e["PATH"] = f"{stub}:{e['PATH']}"
+        self.assertEqual(subprocess.run(["bash", str(ROOT / "setup.sh")], env=e, capture_output=True).returncode, 0)
+        for flag in ("-lc", "-ic"):
+            r = subprocess.run(["bash", flag, "echo $FOO; type -t claude"], env=e, capture_output=True, text=True)
+            self.assertEqual((r.returncode, r.stdout), (0, "1\nfunction\n"), r.stderr[-300:])
+        self.run_setup(h, "--uninstall")
+        self.assertEqual((h / ".bash_profile").read_text(), "export FOO=1\n")
+
+    def test_rerun_and_uninstall_keep_every_byte(self):
+        h = self.home()
+        rc = h / ".bashrc"
+        rc.write_bytes(b"a=1\nx\0y \xff\n")
+        for args in ((), (), ("--uninstall",)):
+            self.assertEqual(self.run_setup(h, *args).returncode, 0)
+        self.assertEqual(rc.read_bytes(), b"a=1\nx\0y \xff\n")
+
+    def test_read_only_command_changes_nothing(self):
+        if os.geteuid() == 0:
+            self.skipTest("root can write anywhere")
+        h = self.home()
+        self.run_setup(h)
+        (h / ".local/bin/claude-sessions").chmod(0o555)
+        r = self.run_setup(h)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("Nothing was changed", r.stderr)
+
+    def test_uninstall_after_changing_config_folder(self):
+        h = self.home()
+        self.run_setup(h)
+        self.run_setup(h, CLAUDE_CONFIG_DIR=str(h / "other"))
+        self.run_setup(h, "--uninstall")
+        for d in (h / ".claude", h / "other"):
+            self.assertFalse((d / "session-dashboard").exists() or (d / "commands/session.md").exists(), d)
 
     def test_foreign_command_is_not_overwritten(self):
         h = self.home()

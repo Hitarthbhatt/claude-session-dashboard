@@ -64,7 +64,7 @@ rc_file() {
 # ok means exactly one start line and one end line, in that order, each exactly our marker.
 block_state() {
   [ -f "$1" ] || { echo none; return; }
-  awk -v b="$2" -v e="$3" '
+  LC_ALL=C awk -v b="$2" -v e="$3" '
     index($0, b) { nb++; if ($0 != b || st != 0) bad = 1; st = 1; next }
     index($0, e) { ne++; if ($0 != e || st != 1) bad = 1; st = 0; next }
     END { if (bad || nb != ne || st != 0 || nb > 1) print "broken"; else if (nb == 1) print "ok"; else print "none" }
@@ -73,10 +73,13 @@ block_state() {
 
 # Remove our block (only when it is exactly one well-formed pair). Writes through symlinks.
 strip_block() {
-  local rc="$1" b="$2" e="$3" tmp
+  local rc="$1" b="$2" e="$3" tmp first last
   [ "$(block_state "$rc" "$b" "$e")" = ok ] || return 0
+  # cut by line number: head and tail copy every byte as it is
+  first="$(LC_ALL=C awk -v b="$b" '$0==b{print NR; exit}' "$rc")"
+  last="$(LC_ALL=C awk -v e="$e" '$0==e{print NR; exit}' "$rc")"
   tmp="$(mktemp)"
-  awk -v b="$b" -v e="$e" '$0==b{skip=1} !skip{print} $0==e{skip=0}' "$rc" > "$tmp"
+  { if [ "$first" -gt 1 ]; then head -n "$((first - 1))" "$rc"; fi; tail -n "+$((last + 1))" "$rc"; } > "$tmp"
   cat "$tmp" > "$rc"
   rm -f "$tmp"
 }
@@ -87,40 +90,45 @@ backup() { if [ -f "$1" ] && [ ! -e "$1.claude-sessions.bak" ] && ! grep -qF "cl
 writable() {  # a file we can write, or one we could create
   local f="$1"
   if [ -e "$f" ]; then [ -w "$f" ]; return; fi
+  if [ -L "$f" ]; then return 1; fi  # a link to nowhere
   f="$(dirname "$f")"
   while [ ! -d "$f" ] && [ "$f" != "/" ] && [ "$f" != "." ]; do f="$(dirname "$f")"; done
   [ -w "$f" ]
 }
 
 uninstall() {
-  local rc f b e pair
+  local rc f b e pair dir
   # the installed command remembers a custom config folder
   if [ -z "$CUSTOM_DIR" ] && [ -f "$BIN" ] && grep -qF "$MARK" "$BIN"; then
     f="$(sed -n "s/^# $MARK-dir: //p" "$BIN" | head -n 1)"
     if [ -n "$f" ]; then CLAUDE_DIR="$f"; fi
   fi
-  APP_DIR="$CLAUDE_DIR/session-dashboard"
-  COMMAND_FILE="$CLAUDE_DIR/commands/session.md"
   while IFS= read -r rc; do
     [ -f "$rc" ] || continue
     for pair in "$BEGIN|$END" "$BEGIN2|$END2"; do
       b="${pair%%|*}"; e="${pair#*|}"
       case "$(block_state "$rc" "$b" "$e")" in
-        ok) strip_block "$rc" "$b" "$e"; say "Removed shell function from $rc"
-            if [ ! -s "$rc" ]; then rm -f "$rc"; fi
-            rm -f "$rc.claude-sessions.bak" ;;
+        ok) if [ ! -w "$rc" ]; then warn "$rc is read-only. Please remove the claude session dashboard block by hand."; continue; fi
+            strip_block "$rc" "$b" "$e"; say "Removed shell function from $rc"
+            # an empty file without a backup is one that setup created
+            if [ ! -s "$rc" ] && [ ! -L "$rc" ] && [ ! -e "$rc.claude-sessions.bak" ]; then rm -f "$rc"; break; fi ;;
         broken) warn "$rc has damaged claude session dashboard markers. Left it alone: please remove the block by hand." ;;
       esac
     done
+    if ! grep -qF "claude session dashboard" "$rc" 2>/dev/null; then rm -f "$rc.claude-sessions.bak"; fi
   done <<EOF2
 $(rc_candidates | awk '!seen[$0]++')
 EOF2
-  if grep -qF "$MARK" "$COMMAND_FILE" 2>/dev/null; then rm -f "$COMMAND_FILE"; say "Removed /session"; fi
   if grep -qF "$MARK" "$BIN" 2>/dev/null; then rm -f "$BIN"; say "Removed $BIN"; fi
-  rm -f "${APP_DIR:?}/sessions_tui.py" "${APP_DIR:?}/cache.json" "${APP_DIR:?}/state.json"
-  rm -f "${APP_DIR:?}"/cache.json.*.tmp "${APP_DIR:?}"/state.json.*.tmp
-  rm -rf "${APP_DIR:?}/__pycache__"
-  rmdir "$APP_DIR" 2>/dev/null || true
+  for dir in "$CLAUDE_DIR" "$HOME/.claude"; do  # the default folder too: it may hold an older install
+    APP_DIR="$dir/session-dashboard"
+    COMMAND_FILE="$dir/commands/session.md"
+    if grep -qF "$MARK" "$COMMAND_FILE" 2>/dev/null; then rm -f "$COMMAND_FILE"; say "Removed /session"; fi
+    rm -f "${APP_DIR:?}/sessions_tui.py" "${APP_DIR:?}/cache.json" "${APP_DIR:?}/state.json"
+    rm -f "${APP_DIR:?}"/cache.json.*.tmp "${APP_DIR:?}"/state.json.*.tmp
+    rm -rf "${APP_DIR:?}/__pycache__"
+    rmdir "$APP_DIR" 2>/dev/null || true
+  done
   say "Uninstalled. Your Claude sessions were not touched."
 }
 
@@ -158,6 +166,9 @@ install() {
     || die "Cannot create folders under $CLAUDE_DIR or $BIN_DIR. Nothing was changed."
   { [ -w "$APP_DIR" ] && [ -w "$BIN_DIR" ] && [ -w "$(dirname "$COMMAND_FILE")" ]; } \
     || die "Cannot write to $APP_DIR, $BIN_DIR or $(dirname "$COMMAND_FILE"). Nothing was changed."
+  for f in "$BIN" "$COMMAND_FILE" "$APP_DIR/sessions_tui.py"; do
+    if [ -d "$f" ] || ! writable "$f"; then die "Cannot write to $f. Nothing was changed."; fi
+  done
   rc="$(rc_file)"
   login=""
   if [ -n "$rc" ] && [ "$(basename "${SHELL:-sh}")" = bash ] && [ "$(uname)" = Darwin ] && [ -f "$HOME/.bashrc" ]; then
@@ -289,7 +300,11 @@ RC
       if [ -s "$login" ] && [ -n "$(tail -c1 "$login")" ]; then echo >> "$login"; fi
       cat >> "$login" <<RC
 $BEGIN2
-[ -f "\$HOME/.bashrc" ] && . "\$HOME/.bashrc"
+if [ -z "\${__cs_login:-}" ]; then  # your .bashrc may read this file again: do not go in circles
+  __cs_login=1
+  if [ -f "\$HOME/.bashrc" ]; then . "\$HOME/.bashrc"; fi
+  unset __cs_login
+fi
 $END2
 RC
       say "Login shells now read .bashrc too ($login)"

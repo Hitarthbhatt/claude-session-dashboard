@@ -61,7 +61,7 @@ https://github.com/Hitarthbhatt/claude-session-dashboard
 | `Enter` | Resume in a new terminal |
 | `o` / `f` / `n` | Resume here / fork / new session in the same folder |
 | `r` | Rename, with a normal movable cursor |
-| `d` | Delete the selected or marked sessions (`Enter` confirms, `Esc` cancels) |
+| `d` | Delete the selected or marked sessions (`Enter` confirms, `Esc` or any other typed key cancels) |
 | `Space` / `a` / `u` / `E` | Mark / mark all shown / unmark all / mark empty sessions (`d` only deletes marks you can see) |
 | `*` | Pin to the top |
 | `v` / `x` / `c` | Read transcript / export as Markdown / copy the resume command |

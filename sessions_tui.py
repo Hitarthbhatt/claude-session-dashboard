@@ -40,7 +40,7 @@ PROJECTS = CLAUDE_DIR / "projects"
 APP = CLAUDE_DIR / "session-dashboard"
 CACHE = APP / "cache.json"
 STATE = APP / "state.json"
-CACHE_VER = 4
+CACHE_VER = 5
 REFRESH_MS = 2000  # auto-refresh interval
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 SORTS = ["recent", "created", "prompts", "size", "title"]
@@ -109,7 +109,7 @@ ASCII_MAP = str.maketrans({"▌": "|", "✓": "v", "★": "*", "●": "*", "⏎"
 
 
 def cw(c):
-    if unicodedata.combining(c):
+    if unicodedata.category(c) in ("Mn", "Me", "Mc", "Cf"):  # marks and joiners take no column
         return 0
     return 2 if unicodedata.east_asian_width(c) in "WF" else 1
 
@@ -117,6 +117,13 @@ def cw(c):
 def clean(s):
     s = re.sub(r"[\r\n\t]+", " ", str(s or ""))
     return "".join(c for c in s if c.isprintable())
+
+
+def edit_text(s):
+    """Text for the line editor: like clean(), but keeps the joiners inside emoji and some scripts,
+    and turns every kind of space into a plain one."""
+    return "".join(" " if c in "\r\n\t" or unicodedata.category(c) == "Zs" else c
+                   for c in s if c.isprintable() or c in "\r\n\t\u200c\u200d" or unicodedata.category(c) == "Zs")
 
 
 CONTROL_RE = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\ud800-\udfff]")
@@ -219,9 +226,13 @@ def is_real_prompt(t):
     return bool(s) and not s.startswith("<") and not s.startswith("[Request interrupted")
 
 
+# Records Claude Code writes before anything has been said. Any other record means "not empty".
+BLANK_TYPES = ("file-history-snapshot", "mode", "permission-mode", "session-owner", "cost-state")
+
+
 def new_info(p):
     return dict(id=p.stem, path=str(p), folder=p.parent.name, cwd=None, branch=None,
-                ai_title=None, custom_title=None, first=None, recent=[], prompts=0, msgs=0,
+                ai_title=None, custom_title=None, first=None, recent=[], prompts=0, msgs=0, other=0,
                 created=None, version=None)
 
 
@@ -241,26 +252,29 @@ def valid_info(i):
             return False
         if i["created"] is not None and not isinstance(i["created"], (int, float)):
             return False
-        return all(type(i[k]) is int for k in ("prompts", "msgs"))
+        return all(type(i[k]) is int for k in ("prompts", "msgs", "other"))
     except Exception:
         return False
 
 
 def is_empty(s):
-    """Certainly empty: no message of any kind and no name given by the user."""
-    return s["msgs"] == 0 and s["prompts"] == 0 and not s["custom_title"]
+    """Certainly empty: no message, no name, and nothing in the file that we could not read."""
+    return not (s["msgs"] or s["prompts"] or s["other"] or s["unread"] or s["custom_title"])
 
 
 def handle_line(info, line):
     try:
         d = json.loads(line)
     except RecursionError:
+        info["other"] += 1
         return True  # absurdly nested: skip the line
     except ValueError:
         return False
+    ty = d.get("type") if isinstance(d, dict) else None
+    if ty not in BLANK_TYPES:
+        info["other"] += 1
     if not isinstance(d, dict):
         return True
-    ty = d.get("type")
     if ty == "custom-title":
         info["custom_title"] = sstr(d.get("customTitle")) or info["custom_title"]
         return True
@@ -313,8 +327,8 @@ def parse_file(p, info=None, offset=0):
                 # last line without a newline: take it if it is complete, else wait for the rest
                 if not handle_line(info, line):
                     break
-            else:
-                handle_line(info, line)
+            elif not handle_line(info, line) and line.strip():
+                info["other"] += 1
             offset += len(raw)
     return info, offset
 
@@ -438,6 +452,7 @@ def scan(progress=None, force=False):
                              "info": info}
         s = dict(info)
         s["size"] = st.st_size
+        s["unread"] = off < st.st_size  # ends in a line that is incomplete or damaged
         s["updated"] = st.st_mtime
         s["title"] = s["custom_title"] or s["ai_title"] or s["first"] or "(empty session)"
         s["project"] = short_path(s["cwd"]) if s["cwd"] else s["folder"]
@@ -479,10 +494,10 @@ def delete_session(s):
     p = Path(s["path"])
     if p.parent.parent != PROJECTS or p.suffix != ".jsonl" or not UUID_RE.match(p.stem):
         raise RuntimeError("refusing: path outside ~/.claude/projects")
-    p.unlink(missing_ok=True)
     side = p.with_suffix("")  # per-session folder (subagents, tool results)
     if UUID_RE.match(side.name) and side.is_dir() and not side.is_symlink():
-        shutil.rmtree(side)
+        shutil.rmtree(side)  # first: if this fails, the conversation itself is still there
+    p.unlink(missing_ok=True)
 
 
 # ---------------------------------------------------------------- terminals
@@ -641,12 +656,19 @@ def copy_text(text):
     return False
 
 
+def shell_cmd(argv):
+    """argv as shell text that keeps a custom config folder."""
+    if os.environ.get("CLAUDE_CONFIG_DIR"):
+        argv = ["env", f"CLAUDE_CONFIG_DIR={CLAUDE_DIR}"] + argv
+    return shlex.join(argv)
+
+
 # ---------------------------------------------------------------- line editor
 class LineEdit:
     """Editable text with a cursor."""
 
     def __init__(self, text=""):
-        self.buf = list(clean(text))
+        self.buf = list(edit_text(text))
         self.pos = len(self.buf)
 
     @property
@@ -746,6 +768,7 @@ class App:
         self.project = None
         self.marked = set()
         self.auto = set()  # the marks that E made: dropped if the session gets a message
+        self.lost_marks = False  # every mark went away by itself: d must not fall back to the cursor
         self.unsaved_pins = set()  # pins toggled while state.json could not be written
         self.state = self.read_state()
         self.status = ""
@@ -754,6 +777,9 @@ class App:
         self.pasted = ""
         self.started = time.time()
         self.resumed = False  # set after Ctrl+Z and fg
+        self.paging = False
+        self.partial = b""
+        self.opened = (None, 0)  # last key that opened a window, and when
 
     def read_state(self):
         return {"pinned": sorted(set(load_state()["pinned"]) ^ self.unsaved_pins)}
@@ -865,15 +891,17 @@ class App:
             self.note(f" Could not read sessions: {clean(e)[:80]}", True)
             return
         self.state = self.read_state()
-        self.auto &= self.marked
+        had = bool(self.marked)
         self.marked &= {s["path"] for s in self.sessions if s["path"] not in self.auto or is_empty(s)}
+        self.auto &= self.marked
+        self.lost_marks = not self.marked and (had or self.lost_marks)
         self.refilter(keep=cur["path"] if cur else None)
 
     def projects(self):
         return sorted({s["project"] for s in self.sessions})
 
     def refilter(self, keep=None):
-        q = self.query.lower()
+        q = self.query.strip().lower()
         pins = set(self.state.get("pinned", []))
         v = [s for s in self.sessions
              if (not self.project or s["project"] == self.project)
@@ -1002,15 +1030,6 @@ class App:
         C = self.C
         y = h - 2
         self.hline(y, 0, w, C["line"])
-        if self.status:
-            msg = self.status.strip()
-            bad = self.bad
-            self.put(y, 1, f" {'✗' if bad else '✓'}  {msg} ", C["err"] if bad else C["ok"])
-        elif self.cur():
-            s = self.cur()
-            self.puts(y, 1, [(" ", 0), (short_path(s["cwd"]) if s["cwd"] else s["folder"], C["proj"]),
-                             (f"  ·  {s['branch']}" if s.get("branch") and s["branch"] != "HEAD" else "", C["muted"]),
-                             (" ", 0)])
         pos = [(" ", 0)]
         shown = len(self.marked_view())
         if self.marked:
@@ -1019,6 +1038,17 @@ class App:
                     ("  ·  ", C["faint"])]
         pos += [(str(self.sel + 1 if self.view else 0), C["text"] | curses.A_BOLD),
                 (f" / {len(self.view)} ", C["muted"])]
+        room = w - 4 - sum(len(t) for t, _ in pos)  # what is left for the message or folder
+        if self.status:
+            msg = self.status.strip()
+            bad = self.bad
+            self.put(y, 1, trunc(f" {'✗' if bad else '✓'}  {msg} ", room), C["err"] if bad else C["ok"])
+        elif self.cur():
+            s = self.cur()
+            branch = f"  ·  {s['branch']}" if s.get("branch") and s["branch"] != "HEAD" else ""
+            path = trunc(short_path(s["cwd"]) if s["cwd"] else s["folder"], room - 2)
+            used = sum(map(cw, path)) + 2
+            self.puts(y, 1, [(" ", 0), (path, C["proj"]), (trunc(branch, room - used), C["muted"]), (" ", 0)])
         self.puts(y, w - 2 - sum(len(t) for t, _ in pos), pos)
 
         # key chips, lowest priority dropped first when narrow
@@ -1151,12 +1181,14 @@ class App:
         """True if ch starts a burst of different characters, which only a paste without markers
         does. The whole burst is dropped. A held-down key repeats one character and is not a paste."""
         burst = [ch]
-        while len(burst) < 3 and isinstance(burst[-1], str) and burst[-1] != "\x1b":
+        while len(burst) < 3 or (len(burst) < 40 and len(set(burst)) == 1):
             nxt = self.peek(0)
             if nxt is None:
                 break
             burst.append(nxt)
-        if len(burst) == 3 and all(isinstance(c, str) and c != "\x1b" for c in burst) and len(set(burst)) > 1:
+            if not isinstance(nxt, str) or nxt == "\x1b":
+                break
+        if len([c for c in burst if isinstance(c, str) and c != "\x1b"]) > 2 and len(set(burst)) > 1:
             while self.peek(150) is not None:
                 pass
             return True
@@ -1169,6 +1201,18 @@ class App:
             self.scr.move(y, x)
         except curses.error:
             pass
+
+    def typed(self, ch):
+        """Text for one typed character. Without a UTF-8 locale curses hands over single bytes."""
+        if ASCII_ONLY and "\x80" <= ch <= "\xff":
+            self.partial += ch.encode("latin-1")
+            try:
+                ch, self.partial = self.partial.decode("utf-8"), b""
+            except UnicodeDecodeError:
+                if len(self.partial) >= 4:
+                    self.partial = b""
+                return ""
+        return edit_text(ch)
 
     def ask(self, label, init="", on_change=None):
         """Single-line editor on the bottom row. Returns str, or None on Esc."""
@@ -1208,16 +1252,20 @@ class App:
                     if not seq:
                         return None
                     if seq == "[200~":  # bracketed paste: one line, never submits
-                        for c in clean(self.pasted):
-                            ed.insert(c)
+                        for c in self.pasted.strip("\r\n"):
+                            for x in self.typed(c):
+                                ed.insert(x)
                     else:
                         ed.do(ESC_KEYS.get(seq))
                 elif ch in EDIT_KEYS:
                     ed.do(EDIT_KEYS[ch])
                 elif isinstance(ch, str):
-                    while isinstance(ch, str) and ch.isprintable():  # all that is waiting, then redraw once
-                        ed.insert(ch)
+                    while True:  # take all that is waiting, then redraw once
+                        for c in self.typed(ch):
+                            ed.insert(c)
                         ch = self.peek(0)
+                        if not isinstance(ch, str) or ch in "\r\n\x1b" or ch in EDIT_KEYS:
+                            break
                     self.unget(ch)
                 elif ch == curses.KEY_RESIZE:
                     self.draw()
@@ -1273,23 +1321,27 @@ class App:
         return ch if isinstance(ch, str) else ""
 
     def read_paste(self):
-        out, end = [], "\x1b[201~"
-        self.scr.timeout(400)
-        try:
-            while len(out) < 200000:
+        """Read up to the end marker. A slow connection can stall for seconds in the middle, and the
+        rest must not count as key presses."""
+        out, last, end = [], "", "\x1b[201~"
+        self.scr.timeout(10000)
+        while not last.endswith(end):
+            try:
                 ch = self.scr.get_wch()
-                if isinstance(ch, str):
+            except curses.error:
+                if self.resumed:
+                    continue
+                break
+            if isinstance(ch, str):
+                last = (last + ch)[-6:]
+                if len(out) < 200000:
                     out.append(ch)
-                    if "".join(out[-6:]) == end:
-                        del out[-6:]
-                        break
-        except curses.error:
-            pass
-        return "".join(out)
+        text = "".join(out)
+        return text[:-6] if text.endswith(end) else text
 
     def confirm(self, msg):
-        """Enter = yes, Esc = no. Other keys are ignored. Enter only counts when it comes alone, with
-        no other input just before or after it, so a paste can never answer for the user."""
+        """Enter = yes, Esc = no. Any other typed text also means no. Enter only counts when it comes
+        alone, with no other input just before or after it, so a paste never answers for the user."""
         curses.flushinp()
         last = time.time()
         while True:
@@ -1324,6 +1376,10 @@ class App:
                 if self.peek(60) is None:
                     return True
                 last = time.time()
+            elif isinstance(ch, str) and ch not in "\r\n":
+                while self.peek(150) is not None:
+                    pass
+                return False
 
     def pager(self, text):
         # private temp file, removed as soon as the pager closes
@@ -1333,10 +1389,11 @@ class App:
             if PASTE_ON:
                 os.write(1, b"\x1b[?2004l")
             curses.endwin()
+            self.paging = True
             old = signal.signal(signal.SIGINT, signal.SIG_IGN)  # Ctrl+C belongs to less
             try:
                 if shutil.which("less") and os.environ.get("TERM", "dumb") != "dumb":
-                    subprocess.call(["less", "-R", "+G", f.name])
+                    subprocess.call(["less", "-R", "-+F", "-+E", "-+e", "+G", f.name])
                 else:
                     print(text)
                     input("\nPress Enter to go back ")
@@ -1344,6 +1401,7 @@ class App:
                 pass
             finally:
                 signal.signal(signal.SIGINT, old)
+                self.paging = False
         if PASTE_ON:
             os.write(1, b"\x1b[?2004h")
         self.scr.clearok(True)
@@ -1416,9 +1474,7 @@ class App:
             self.note(" claude command missing from PATH. Is Claude Code installed?", True)
             return False
         if not here:
-            cmd = shlex.join(argv)
-            if os.environ.get("CLAUDE_CONFIG_DIR"):
-                cmd = shlex.join(["env", f"CLAUDE_CONFIG_DIR={CLAUDE_DIR}"]) + " " + cmd
+            cmd = shell_cmd(argv)
             self.note(" Opening…")
             self.draw()
             used = open_new_terminal(cmd, cwd, title)
@@ -1482,6 +1538,11 @@ class App:
                 continue
             if self.too_small() and ch not in ("q", "Q", "\x1b"):
                 continue  # nothing is visible to act on
+            if ch in ("\n", "\r", curses.KEY_ENTER, "f", "n") and ch == self.opened[0] \
+                    and time.time() - self.opened[1] < 0.8:
+                self.opened = (ch, time.time())
+                continue  # the key is being held down: one window is enough
+            self.opened = (None, 0)
             s = self.cur()
             n = len(self.view)
             h, _ = self.scr.getmaxyx()
@@ -1543,6 +1604,7 @@ class App:
                 self.auto -= self.marked
             elif ch == "u":
                 self.marked.clear()
+                self.lost_marks = False
             elif ch == "E":
                 now = time.time()
                 empties = {x["path"] for x in self.view if is_empty(x) and now - x["updated"] >= 120}
@@ -1556,7 +1618,7 @@ class App:
             elif ch == "r" and s:
                 init = s["custom_title"] or s["ai_title"] or s["first"] or ""
                 t = self.ask("rename", init)
-                if t and t.strip() and t.strip() != clean(init).strip():
+                if t and t.strip() and t.strip() != edit_text(init).strip():
                     try:
                         rename_session(s, t.strip())
                     except Exception as e:
@@ -1565,6 +1627,10 @@ class App:
                         self.reload()
                         self.note(f" Renamed to '{t.strip()}'")
             elif ch == "d":
+                if self.lost_marks and not self.marked:
+                    self.lost_marks = False
+                    self.note(" The marked sessions changed, so nothing is marked now.", True)
+                    continue
                 tg = self.targets()
                 if not tg:
                     continue
@@ -1576,9 +1642,11 @@ class App:
                 else:
                     what = f"{len(tg)} marked sessions"
                 if self.confirm(f" {warn}Delete {what} permanently?"):
-                    auto = {x["path"] for x in tg} & self.auto
-                    self.reload(quiet=True)  # an "empty" session may have been used meanwhile
-                    tg = [x for x in tg if x["path"] not in auto or x["path"] in self.marked]
+                    self.reload(quiet=True)  # a session may have been used while the question was open
+                    size = {x["path"]: x["size"] for x in self.sessions}
+                    self.lost_marks = False
+                    used = [x for x in tg if x not in live and size.get(x["path"], x["size"]) != x["size"]]
+                    tg = [x for x in tg if x not in used]
                     errs = 0
                     gone = []
                     for x in tg:
@@ -1593,17 +1661,25 @@ class App:
                     for sid in {x["id"] for x in gone} - left:
                         if sid in self.state["pinned"]:
                             self.toggle_pin(sid)
-                    self.note(f" Deleted {len(gone)} session(s)" + (f", {errs} failed" if errs else ""), bool(errs))
+                    self.note(f" Deleted {len(gone)} session(s)" + (f", {errs} failed" if errs else "")
+                              + (f", kept {len(used)} that just changed" if used else ""), bool(errs or used))
             elif ch in ("\n", "\r", curses.KEY_ENTER, "o", "f") and s:
                 argv = ["claude", "--resume", s["id"]] + (["--fork-session"] if ch == "f" else [])
                 title = ("fork: " if ch == "f" else "") + trunc(s["title"], 40)
                 if self.open_session(s["cwd"], argv, title, here=ch == "o"):
                     return
+                curses.flushinp()
+                self.opened = (ch, time.time())
             elif ch == "n" and s:
                 if self.open_session(s["cwd"], ["claude"], "new: " + os.path.basename(s["cwd"] or "")):
                     return
+                curses.flushinp()
+                self.opened = (ch, time.time())
             elif ch == "c" and s:
-                cmd = f"cd {shlex.quote(s['cwd'] or '.')} && claude --resume {shlex.quote(s['id'])}"
+                if not (s["cwd"] or "").isprintable():  # would act as key presses when pasted
+                    self.note(" Not copied: the folder name has control characters.", True)
+                    continue
+                cmd = f"cd {shlex.quote(s['cwd'] or '.')} && {shell_cmd(['claude', '--resume', s['id']])}"
                 ok = copy_text(cmd)
                 self.note((" Copied: " if ok else " Clipboard tool missing. Run: ") + clean(cmd), not ok)
             elif ch == "v" and s:
@@ -1649,10 +1725,12 @@ def print_list():
 
 
 def launch():
-    cmd = shlex.join([sys.executable, os.path.abspath(__file__)])
-    if os.environ.get("CLAUDE_CONFIG_DIR"):
-        cmd = shlex.join(["env", f"CLAUDE_CONFIG_DIR={CLAUDE_DIR}"]) + " " + cmd
-    used = open_new_terminal(cmd, os.getcwd(), "Claude Sessions")
+    cmd = shell_cmd([sys.executable, os.path.abspath(__file__)])
+    try:
+        cwd = os.getcwd()
+    except OSError:  # the folder was deleted
+        cwd = str(HOME)
+    used = open_new_terminal(cmd, cwd, "Claude Sessions")
     print(f"Session dashboard opened in {MAC_APPS.get(used, used)}." if used else
           "No terminal could be opened from here. Run `claude --session` in a terminal instead.")
 
@@ -1689,6 +1767,13 @@ def main():
         return
     signal.signal(signal.SIGHUP, lambda *a: sys.exit(129))  # closing the tab ends the process, tidily
     signal.signal(signal.SIGTERM, lambda *a: sys.exit(143))  # let curses restore the terminal
+    try:
+        curses.setupterm()
+        if not curses.tigetstr("cup"):
+            raise curses.error("it cannot move the cursor")
+    except curses.error as e:
+        sys.exit(f"Can't use this terminal (TERM={clean(os.environ.get('TERM'))}): {e}. "
+                 "Use `claude-sessions --list` instead.")
     os.environ.setdefault("ESCDELAY", "25")
     global LIGHT
     LIGHT = detect_light()
@@ -1699,12 +1784,19 @@ def main():
         app = App(scr)
 
         def on_stop(sig, frame):  # Ctrl+Z: give the terminal back, then take it again on fg
-            curses.endwin()
+            if not app.paging:
+                if PASTE_ON:
+                    os.write(1, b"\x1b[?2004l")
+                curses.endwin()
             signal.signal(signal.SIGTSTP, signal.SIG_DFL)
             os.kill(os.getpid(), signal.SIGTSTP)
 
         def on_cont(sig, frame):
             signal.signal(signal.SIGTSTP, on_stop)
+            if app.paging:
+                return
+            if PASTE_ON:
+                os.write(1, b"\x1b[?2004h")
             scr.clearok(True)
             app.resumed = True
 
@@ -1730,6 +1822,8 @@ def main():
                  "Use `claude-sessions --list` instead.")
     if holder.get("exec"):
         cwd, argv = holder["exec"]
+        if os.environ.get("CLAUDE_CONFIG_DIR"):
+            os.environ["CLAUDE_CONFIG_DIR"] = str(CLAUDE_DIR)  # a relative one would break after chdir
         try:
             os.chdir(cwd)
         except OSError as e:
