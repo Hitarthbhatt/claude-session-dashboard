@@ -101,6 +101,13 @@ uninstall() {
   fi
   APP_DIR="$CLAUDE_DIR/session-dashboard"
   COMMAND_FILE="$CLAUDE_DIR/commands/session.md"
+  # an install made with another CLAUDE_CONFIG_DIR earlier: clean the default folder too
+  if [ "$CLAUDE_DIR" != "$HOME/.claude" ]; then
+    rm -f "${HOME:?}/.claude/session-dashboard/sessions_tui.py" "${HOME:?}/.claude/session-dashboard/cache.json" \
+      "${HOME:?}/.claude/session-dashboard/state.json"
+    if grep -qF "$MARK" "$HOME/.claude/commands/session.md" 2>/dev/null; then rm -f "${HOME:?}/.claude/commands/session.md"; fi
+    rmdir "$HOME/.claude/session-dashboard" "$HOME/.claude/commands" 2>/dev/null || true
+  fi
   while IFS= read -r rc; do
     [ -f "$rc" ] || continue
     for pair in "$BEGIN|$END" "$BEGIN2|$END2"; do
@@ -120,7 +127,7 @@ EOF2
   rm -f "${APP_DIR:?}/sessions_tui.py" "${APP_DIR:?}/cache.json" "${APP_DIR:?}/state.json"
   rm -f "${APP_DIR:?}"/cache.json.*.tmp "${APP_DIR:?}"/state.json.*.tmp
   rm -rf "${APP_DIR:?}/__pycache__"
-  rmdir "$APP_DIR" 2>/dev/null || true
+  rmdir "$APP_DIR" "$(dirname "$COMMAND_FILE")" "$BIN_DIR" 2>/dev/null || true
   say "Uninstalled. Your Claude sessions were not touched."
 }
 
@@ -282,6 +289,10 @@ RC
       say "Shell function added to $rc"
     fi
     fn_ok=1
+    if grep -qE '^[[:space:]]*alias[[:space:]]+([-][a-zA-Z]+[[:space:]]+)*([^=[:space:]]+=[^[:space:]]*[[:space:]]+)*claude=' "$rc"; then
+      warn "$rc has an alias named claude. It is kept, so claude --session will not work: use claude-sessions."
+      fn_ok=""
+    fi
     # bash on macOS runs login shells, which only read .bashrc when a login file asks for it
     if [ -n "$login" ] && ! grep -qE '^[^#]*(\.|source)[[:space:]]+[^#]*bashrc' "$login" 2>/dev/null \
         && [ "$(block_state "$login" "$BEGIN2" "$END2")" = none ]; then

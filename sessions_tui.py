@@ -103,6 +103,7 @@ HELP = """
 # ---------------------------------------------------------------- text utils
 LATE_REPLY = False  # the terminal did not answer the colour query in time
 PASTE_ON = False
+ENDED = False  # curses is suspended while the pager is open
 ASCII_ONLY = False  # set in main() when the terminal's encoding is not UTF-8
 ASCII_MAP = str.maketrans({"▌": "|", "✓": "v", "★": "*", "●": "*", "⏎": "Enter", "…": "~", "·": "-",
                            "◆": "*", "⚠": "!", "✗": "x", "›": ">", "▍": "|", "↑": "^", "↓": "v", "→": "->"})
@@ -119,7 +120,7 @@ def clean(s):
     return "".join(c for c in s if c.isprintable())
 
 
-CONTROL_RE = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\ud800-\udfff]")
+CONTROL_RE = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\ud800-\udfff\u202a-\u202e\u2066-\u2069]")
 
 
 def safe_text(s):
@@ -319,10 +320,20 @@ def parse_file(p, info=None, offset=0):
     return info, offset
 
 
-def transcript(path):
-    out = []
+def transcript(path, limit=20_000_000):
+    out, size = [], [0]
+
+    def add(x):
+        out.append(x)
+        size[0] += len(x)
+
     with open(path, encoding="utf-8", errors="replace") as f:
         for line in f:
+            if size[0] > limit:
+                add("\n(transcript cut here: it is very long)\n")
+                break
+            if '"user"' not in line and '"assistant"' not in line:
+                continue
             try:
                 d = json.loads(line)
             except (ValueError, RecursionError):
@@ -336,16 +347,16 @@ def transcript(path):
                 t = text_of(msg.get("content"))
                 if is_real_prompt(t):
                     ts = (sstr(d.get("timestamp")) or "")[:16].replace("T", " ")
-                    out.append(f"\n## You  ({ts})\n\n{t.strip()}\n")
+                    add(f"\n## You  ({ts})\n\n{t.strip()}\n")
             elif ty == "assistant":
                 blocks = msg.get("content")
                 for b in blocks if isinstance(blocks, list) else []:
                     if not isinstance(b, dict):
                         continue
                     if b.get("type") == "text" and isinstance(b.get("text"), str) and b["text"].strip():
-                        out.append(f"\n## Claude\n\n{b['text'].strip()}\n")
+                        add(f"\n## Claude\n\n{b['text'].strip()}\n")
                     elif b.get("type") == "tool_use":
-                        out.append(f"\n  · tool: {clean(b.get('name'))}\n")
+                        add(f"\n  · tool: {clean(b.get('name'))}\n")
     return safe_text("".join(out))
 
 
@@ -729,7 +740,7 @@ EDIT_KEYS = {
 ESC_KEYS = {"OD": "left", "OC": "right", "OH": "home", "OF": "end", "b": "word_left", "f": "word_right", "\x7f": "kill_word", "[D": "left", "[C": "right",
             "[H": "home", "[F": "end", "[1;3D": "word_left", "[1;3C": "word_right",
             "[1;5D": "word_left", "[1;5C": "word_right", "[1;9D": "word_left", "[1;9C": "word_right",
-            "[3~": "delete"}
+            "[3~": "delete", "[1~": "home", "[7~": "home", "[4~": "end", "[8~": "end"}
 NAMED_KEYS = {b"kLFT3": "word_left", b"kRIT3": "word_right", b"kLFT5": "word_left", b"kRIT5": "word_right"}
 
 
@@ -1273,14 +1284,16 @@ class App:
         return ch if isinstance(ch, str) else ""
 
     def read_paste(self):
-        out, end = [], "\x1b[201~"
-        self.scr.timeout(400)
+        out, end, tail = [], "\x1b[201~", ""
+        self.scr.timeout(3000)
         try:
-            while len(out) < 200000:
+            while True:  # to the end marker, however long; only the first 100000 characters are kept
                 ch = self.scr.get_wch()
                 if isinstance(ch, str):
-                    out.append(ch)
-                    if "".join(out[-6:]) == end:
+                    tail = (tail + ch)[-6:]
+                    if len(out) < 100000:
+                        out.append(ch)
+                    if tail == end:
                         del out[-6:]
                         break
         except curses.error:
@@ -1326,6 +1339,7 @@ class App:
                 last = time.time()
 
     def pager(self, text):
+        global ENDED
         # private temp file, removed as soon as the pager closes
         with tempfile.NamedTemporaryFile("w", suffix=".md", encoding="utf-8") as f:
             f.write(text)
@@ -1333,6 +1347,7 @@ class App:
             if PASTE_ON:
                 os.write(1, b"\x1b[?2004l")
             curses.endwin()
+            ENDED = True
             old = signal.signal(signal.SIGINT, signal.SIG_IGN)  # Ctrl+C belongs to less
             try:
                 if shutil.which("less") and os.environ.get("TERM", "dumb") != "dumb":
@@ -1342,12 +1357,13 @@ class App:
                     input("\nPress Enter to go back ")
             except (KeyboardInterrupt, EOFError):
                 pass
-            finally:
+            finally:  # also when we are being terminated: leave curses in a state it can close
                 signal.signal(signal.SIGINT, old)
-        if PASTE_ON:
-            os.write(1, b"\x1b[?2004h")
-        self.scr.clearok(True)
-        self.scr.refresh()
+                ENDED = False
+                if PASTE_ON:
+                    os.write(1, b"\x1b[?2004h")
+                self.scr.clearok(True)
+                self.scr.refresh()
         curses.flushinp()
 
     def help(self):
@@ -1642,9 +1658,20 @@ class App:
         self.note(f" Exported to {clean(short_path(str(out)))}")
 
 
+def out_line(text):
+    """print() that cannot fail on a terminal or pipe that is not UTF-8."""
+    if ASCII_ONLY:
+        text = text.translate(ASCII_MAP).encode("ascii", "replace").decode()
+    try:
+        print(text)
+    except UnicodeEncodeError:
+        enc = getattr(sys.stdout, "encoding", None) or "ascii"
+        print(text.encode(enc, "replace").decode(enc))
+
+
 def print_list():
     for s in sorted(scan(), key=lambda s: -s["updated"]):
-        print(f"{s['id']}  {fmt_age(s['updated']):>5}  {s['prompts']:>4}  "
+        out_line(f"{s['id']}  {fmt_age(s['updated']):>5}  {s['prompts']:>4}  "
               f"{trunc(s['project'], 28, pad=True)}  {clean(s['title'])[:70]}")
 
 
@@ -1699,12 +1726,17 @@ def main():
         app = App(scr)
 
         def on_stop(sig, frame):  # Ctrl+Z: give the terminal back, then take it again on fg
-            curses.endwin()
+            if PASTE_ON:
+                os.write(1, b"\x1b[?2004l")
+            if not ENDED:
+                curses.endwin()
             signal.signal(signal.SIGTSTP, signal.SIG_DFL)
             os.kill(os.getpid(), signal.SIGTSTP)
 
         def on_cont(sig, frame):
             signal.signal(signal.SIGTSTP, on_stop)
+            if PASTE_ON:
+                os.write(1, b"\x1b[?2004h")
             scr.clearok(True)
             app.resumed = True
 
@@ -1734,7 +1766,7 @@ def main():
             os.chdir(cwd)
         except OSError as e:
             sys.exit(f"Can't open {clean(cwd)}: {e}")
-        print(f"→ {clean(' '.join(argv))}  (in {clean(short_path(cwd))})")
+        out_line(f"→ {clean(' '.join(argv))}  (in {clean(short_path(cwd))})")
         os.execvp(argv[0], argv)
 
 
