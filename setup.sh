@@ -276,7 +276,11 @@ unset __cs_kind
 $END
 RC
     fi
-    say "Shell function added to $rc (original saved as $rc.claude-sessions.bak)"
+    if [ -f "$rc.claude-sessions.bak" ]; then
+      say "Shell function added to $rc (original saved as $rc.claude-sessions.bak)"
+    else
+      say "Shell function added to $rc"
+    fi
     fn_ok=1
     # bash on macOS runs login shells, which only read .bashrc when a login file asks for it
     if [ -n "$login" ] && ! grep -qE '^[^#]*(\.|source)[[:space:]]+[^#]*bashrc' "$login" 2>/dev/null \
@@ -311,6 +315,10 @@ if [ -n "${CLAUDE_CONFIG_DIR:-}" ]; then
 else
   CLAUDE_DIR="$HOME/.claude"
 fi
+
+case "$CLAUDE_DIR$HOME" in
+  *$'\n'*) die "Folder names with a line break are not supported. Nothing was changed." ;;
+esac
 
 case "${1:-}" in
   "")          install ;;

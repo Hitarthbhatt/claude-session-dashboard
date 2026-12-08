@@ -119,11 +119,13 @@ def clean(s):
     return "".join(c for c in s if c.isprintable())
 
 
+CONTROL_RE = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\ud800-\udfff]")
+
+
 def safe_text(s):
     """Text for files and the pager: keeps newlines and tabs, drops escape and other control
     characters and lone surrogates, so a transcript cannot drive the terminal."""
-    s = str(s) if isinstance(s, str) else ""
-    return "".join(c for c in s if c in "\n\t" or unicodedata.category(c) not in ("Cc", "Cs"))
+    return CONTROL_RE.sub("", s) if isinstance(s, str) else ""
 
 
 def sstr(v):
@@ -242,6 +244,11 @@ def valid_info(i):
         return all(type(i[k]) is int for k in ("prompts", "msgs"))
     except Exception:
         return False
+
+
+def is_empty(s):
+    """Certainly empty: no message of any kind and no name given by the user."""
+    return s["msgs"] == 0 and s["prompts"] == 0 and not s["custom_title"]
 
 
 def handle_line(info, line):
@@ -738,12 +745,18 @@ class App:
         self.sort = 0
         self.project = None
         self.marked = set()
-        self.state = load_state()
+        self.auto = set()  # the marks that E made: dropped if the session gets a message
+        self.unsaved_pins = set()  # pins toggled while state.json could not be written
+        self.state = self.read_state()
         self.status = ""
         self.bad = False
         self.exec_after = None
         self.pasted = ""
         self.started = time.time()
+        self.resumed = False  # set after Ctrl+Z and fg
+
+    def read_state(self):
+        return {"pinned": sorted(set(load_state()["pinned"]) ^ self.unsaved_pins)}
 
     def note(self, msg, bad=False):
         self.status, self.bad = msg, bad
@@ -851,8 +864,9 @@ class App:
         except Exception as e:  # never let one bad refresh close the dashboard
             self.note(f" Could not read sessions: {clean(e)[:80]}", True)
             return
-        self.state = load_state()
-        self.marked &= {s["path"] for s in self.sessions}
+        self.state = self.read_state()
+        self.auto &= self.marked
+        self.marked &= {s["path"] for s in self.sessions if s["path"] not in self.auto or is_empty(s)}
         self.refilter(keep=cur["path"] if cur else None)
 
     def projects(self):
@@ -1097,6 +1111,59 @@ class App:
         return out
 
     # -- input helpers
+    def too_small(self):
+        h, w = self.scr.getmaxyx()
+        return h < 8 or w < 40
+
+    def wait_key(self):
+        """Block until a key. Ctrl+Z and other signals interrupt the read, which is not an error."""
+        fails = 0
+        while True:
+            start = time.time()
+            try:
+                return self.scr.get_wch()
+            except curses.error:
+                fails = fails + 1 if time.time() - start < 0.05 else 0
+                if fails > 50:
+                    sys.exit(129)  # the terminal is gone
+                if self.resumed:
+                    self.resumed = False
+                    return curses.KEY_RESIZE  # redraw
+
+    def peek(self, ms):
+        """The next key if one arrives within ms, else None."""
+        self.scr.timeout(ms)
+        try:
+            return self.scr.get_wch()
+        except curses.error:
+            return None
+        finally:
+            self.scr.timeout(-1)
+
+    @staticmethod
+    def unget(ch):
+        if isinstance(ch, str):
+            curses.unget_wch(ch)
+        elif ch is not None:
+            curses.ungetch(ch)
+
+    def is_paste(self, ch):
+        """True if ch starts a burst of different characters, which only a paste without markers
+        does. The whole burst is dropped. A held-down key repeats one character and is not a paste."""
+        burst = [ch]
+        while len(burst) < 3 and isinstance(burst[-1], str) and burst[-1] != "\x1b":
+            nxt = self.peek(0)
+            if nxt is None:
+                break
+            burst.append(nxt)
+        if len(burst) == 3 and all(isinstance(c, str) and c != "\x1b" for c in burst) and len(set(burst)) > 1:
+            while self.peek(150) is not None:
+                pass
+            return True
+        for c in reversed(burst[1:]):
+            self.unget(c)
+        return False
+
     def mv(self, y, x):
         try:
             self.scr.move(y, x)
@@ -1126,14 +1193,17 @@ class App:
                 self.mv(h - 1, min(w - 1, x + col))
                 self.scr.refresh()
                 try:
-                    ch = self.scr.get_wch()
+                    ch = self.wait_key()
                 except KeyboardInterrupt:
                     return None
                 before = ed.text
                 if ch in ("\n", "\r", curses.KEY_ENTER):
-                    curses.flushinp()  # drop whatever a multi-line paste left behind
-                    return ed.text
-                if ch == "\x1b":
+                    nxt = self.peek(30)
+                    if nxt is None:
+                        return ed.text
+                    self.unget(nxt)  # more text right behind it: a line break inside a paste
+                    ed.insert(" ")
+                elif ch == "\x1b":
                     seq = self.esc_seq()
                     if not seq:
                         return None
@@ -1145,8 +1215,10 @@ class App:
                 elif ch in EDIT_KEYS:
                     ed.do(EDIT_KEYS[ch])
                 elif isinstance(ch, str):
-                    if ch.isprintable():
+                    while isinstance(ch, str) and ch.isprintable():  # all that is waiting, then redraw once
                         ed.insert(ch)
+                        ch = self.peek(0)
+                    self.unget(ch)
                 elif ch == curses.KEY_RESIZE:
                     self.draw()
                 else:
@@ -1216,10 +1288,10 @@ class App:
         return "".join(out)
 
     def confirm(self, msg):
-        """Enter = yes, Esc = no. Other keys are ignored, and so is anything that arrives in the
-        first moments, so a paste can never answer for the user."""
+        """Enter = yes, Esc = no. Other keys are ignored. Enter only counts when it comes alone, with
+        no other input just before or after it, so a paste can never answer for the user."""
         curses.flushinp()
-        shown = time.time()
+        last = time.time()
         while True:
             h, w = self.scr.getmaxyx()
             y = h - 2
@@ -1238,18 +1310,20 @@ class App:
             self.chips(h - 1, w, [("⏎", "yes"), ("esc", "cancel")])
             self.scr.refresh()
             try:
-                ch = self.scr.get_wch()
+                ch = self.wait_key()
             except KeyboardInterrupt:
                 return False
-            early = time.time() - shown < 0.25
+            quiet, last = time.time() - last >= 0.25, time.time()
             if ch == "\x1b":
                 if not self.esc_seq():
                     return False
             elif ch == curses.KEY_RESIZE:
                 self.scr.erase()
                 self.draw()
-            elif ch in ("\n", "\r", curses.KEY_ENTER) and not early:
-                return True
+            elif ch in ("\n", "\r", curses.KEY_ENTER) and quiet and not self.too_small():
+                if self.peek(60) is None:
+                    return True
+                last = time.time()
 
     def pager(self, text):
         # private temp file, removed as soon as the pager closes
@@ -1309,7 +1383,7 @@ class App:
             self.puts(h - 1, 1, [(" any key ", C["chip"]), (more, C["muted"])])
             self.scr.refresh()
             try:
-                ch = self.scr.get_wch()
+                ch = self.wait_key()
             except KeyboardInterrupt:
                 return
             if ch in (curses.KEY_DOWN, "j"):
@@ -1325,6 +1399,8 @@ class App:
             else:
                 if ch == "\x1b":
                     self.esc_seq()
+                elif isinstance(ch, str):
+                    self.is_paste(ch)
                 return
 
     # -- actions
@@ -1362,9 +1438,12 @@ class App:
         return [c] if c else []
 
     def toggle_pin(self, sid):
-        pins = set(load_state()["pinned"]) ^ {sid}  # re-read: another dashboard may have changed it
+        pins = set(self.read_state()["pinned"]) ^ {sid}  # re-read: another dashboard may have changed it
         self.state = {"pinned": sorted(pins)}
-        if not save_json(STATE, self.state):
+        if save_json(STATE, self.state):
+            self.unsaved_pins.clear()
+        else:
+            self.unsaved_pins ^= {sid}
             self.note(" Pin kept for this window only: could not save it.", True)
 
     def run(self):
@@ -1376,15 +1455,19 @@ class App:
         self.scr.keypad(True)
         curses.flushinp()
         self.reload()
-        idle = 0
+        idle = fails = 0
         while True:
             self.draw()
             self.scr.timeout(REFRESH_MS)
+            waiting = time.time()
             try:
                 ch = self.scr.get_wch()
             except KeyboardInterrupt:
                 return
             except curses.error:  # no key pressed: auto-refresh
+                fails = fails + 1 if time.time() - waiting < 0.05 else 0
+                if fails > 50:
+                    sys.exit(129)  # the terminal is gone
                 idle += 1
                 if idle >= 2:
                     self.note("")
@@ -1392,8 +1475,13 @@ class App:
                 continue
             finally:
                 self.scr.timeout(-1)  # prompts, confirms and help wait for a key
-            idle = 0
+            idle = fails = 0
             self.note("")
+            if isinstance(ch, str) and ch != "\x1b" and self.is_paste(ch):
+                self.note(" Ignored pasted text", True)
+                continue
+            if self.too_small() and ch not in ("q", "Q", "\x1b"):
+                continue  # nothing is visible to act on
             s = self.cur()
             n = len(self.view)
             h, _ = self.scr.getmaxyx()
@@ -1448,15 +1536,17 @@ class App:
                 self.refilter()
             elif ch == " " and s:
                 self.marked ^= {s["path"]}
+                self.auto.discard(s["path"])
                 self.sel = min(n - 1, self.sel + 1)
             elif ch == "a":
                 self.marked |= {x["path"] for x in self.view}
+                self.auto -= self.marked
             elif ch == "u":
                 self.marked.clear()
             elif ch == "E":
                 now = time.time()
-                empties = {x["path"] for x in self.view if x["msgs"] == 0 and x["prompts"] == 0
-                           and not x["custom_title"] and now - x["updated"] >= 120}
+                empties = {x["path"] for x in self.view if is_empty(x) and now - x["updated"] >= 120}
+                self.auto |= empties - self.marked
                 self.marked |= empties
                 self.note(f" Marked {len(empties)} empty sessions. Press d to delete them." if empties
                           else " No empty sessions found.")
@@ -1479,13 +1569,16 @@ class App:
                 if not tg:
                     continue
                 live = [x for x in tg if time.time() - x["updated"] < 120]
-                warn = "  (one looks LIVE right now!)" if live else ""
+                warn = "LIVE now! " if live else ""  # first, so a narrow window cannot cut it off
                 if len(tg) == 1:
-                    room = max(8, self.scr.getmaxyx()[1] - 38 - len(warn))
+                    room = max(8, self.scr.getmaxyx()[1] - 30 - len(warn))
                     what = f"'{trunc(tg[0]['title'], min(50, room))}'"
                 else:
                     what = f"{len(tg)} marked sessions"
-                if self.confirm(f" Delete {what} permanently?{warn}"):
+                if self.confirm(f" {warn}Delete {what} permanently?"):
+                    auto = {x["path"] for x in tg} & self.auto
+                    self.reload(quiet=True)  # an "empty" session may have been used meanwhile
+                    tg = [x for x in tg if x["path"] not in auto or x["path"] in self.marked]
                     errs = 0
                     gone = []
                     for x in tg:
@@ -1497,9 +1590,9 @@ class App:
                     self.marked -= {x["path"] for x in gone}
                     self.reload()
                     left = {x["id"] for x in self.sessions}  # a copy under another project keeps its pin
-                    pins = set(load_state()["pinned"]) - ({x["id"] for x in gone} - left)
-                    self.state = {"pinned": sorted(pins)}
-                    save_json(STATE, self.state)
+                    for sid in {x["id"] for x in gone} - left:
+                        if sid in self.state["pinned"]:
+                            self.toggle_pin(sid)
                     self.note(f" Deleted {len(gone)} session(s)" + (f", {errs} failed" if errs else ""), bool(errs))
             elif ch in ("\n", "\r", curses.KEY_ENTER, "o", "f") and s:
                 argv = ["claude", "--resume", s["id"]] + (["--fork-session"] if ch == "f" else [])
@@ -1514,6 +1607,9 @@ class App:
                 ok = copy_text(cmd)
                 self.note((" Copied: " if ok else " Clipboard tool missing. Run: ") + clean(cmd), not ok)
             elif ch == "v" and s:
+                self.note(" Reading…")
+                self.draw()
+                self.note("")
                 try:
                     text = f"# {clean(s['title'])}\n" + transcript(s["path"])
                 except OSError as e:
@@ -1521,6 +1617,8 @@ class App:
                 else:
                     self.pager(text)
             elif ch == "x" and s:
+                self.note(" Exporting…")
+                self.draw()
                 try:
                     self.export(s)
                 except Exception as e:
@@ -1573,6 +1671,9 @@ def main():
     if "--launch" in args:
         launch()
         return
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")  # e.g. LC_ALL=C
     global ASCII_ONLY
     try:
         locale.setlocale(locale.LC_ALL, "")
@@ -1605,6 +1706,7 @@ def main():
         def on_cont(sig, frame):
             signal.signal(signal.SIGTSTP, on_stop)
             scr.clearok(True)
+            app.resumed = True
 
         signal.signal(signal.SIGTSTP, on_stop)
         signal.signal(signal.SIGCONT, on_cont)

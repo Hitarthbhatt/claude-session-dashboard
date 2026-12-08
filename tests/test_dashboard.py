@@ -303,7 +303,12 @@ class Screen(unittest.TestCase):
         pump(1.5)
         for k in keys:
             try:
-                os.write(fd, k)
+                if callable(k):
+                    k()
+                elif isinstance(k, signal.Signals):
+                    os.kill(pid, k)
+                else:
+                    os.write(fd, k)
             except OSError:
                 break
             pump(0.4)
@@ -329,6 +334,31 @@ class Screen(unittest.TestCase):
             clear_other = [b"\x1b", b"\x1b"]
             status, out = self.drive([pasted] + clear_other)
             self.assertTrue(f.exists(), pasted)
+
+    def test_long_paste_without_markers_never_deletes_or_opens(self):
+        f = make_session()
+        text = b"Please add a delete feature\nthen run the tests and fix any errors\n"
+        chunks = [(text * 60)[i:i + 400] for i in range(0, len(text) * 60, 400)]
+        for start in ([], [b"d"], [b"r"]):
+            self.drive(start + chunks[:8] + [b"\x1b", b"\x1b", b"\x1b"], {"SESSIONS_TERMINAL": "here"})
+            self.assertTrue(f.exists(), start)
+
+    def test_marked_empty_session_that_gets_used_is_kept(self):
+        f = make_session()
+        f.write_text("")
+        os.utime(f, (1e9, 1e9))
+        real = '{"type":"user","message":{"content":"real work"}}\n'
+        for keys in ([b"E", f, b"d", b"\r"], [b"E", b"d", f, b"\r"]):
+            f.write_text("")
+            os.utime(f, (1e9, 1e9))
+            self.drive([(lambda: f.write_text(real)) if k is f else k for k in keys] + [b"\x1b", b"q"])
+            self.assertTrue(f.exists())
+
+    def test_suspend_in_a_prompt_does_not_close(self):
+        make_session()
+        for key in (b"r", b"d", b"?"):
+            status, out = self.drive([key, signal.SIGTSTP, signal.SIGCONT, b"\x1b", b"q"])
+            self.assertEqual(status, 0, out[-500:])
 
     def test_paste_into_rename_is_one_line(self):
         make_session()
