@@ -372,6 +372,7 @@ class Screen(unittest.TestCase):
         r = subprocess.run([sys.executable, str(ROOT / "sessions_tui.py"), "--list"], env=e,
                            capture_output=True, timeout=30)
         self.assertEqual(r.returncode, 0, r.stderr)
+        clear_projects()
 
     def test_paste_into_rename_is_one_line(self):
         make_session()
