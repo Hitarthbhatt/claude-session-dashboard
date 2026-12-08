@@ -293,6 +293,10 @@ RC
       say "Shell function added to $rc"
     fi
     fn_ok=1
+    if grep -qE '^[[:space:]]*alias[[:space:]]+([-][a-zA-Z]+[[:space:]]+)*([^=[:space:]]+=[^[:space:]]*[[:space:]]+)*claude=' "$rc"; then
+      warn "$rc has an alias named claude. It is kept, so claude --session will not work: use claude-sessions."
+      fn_ok=""
+    fi
     # bash on macOS runs login shells, which only read .bashrc when a login file asks for it
     if [ -n "$login" ] && ! grep -qE '^[^#]*(\.|source)[[:space:]]+[^#]*bashrc' "$login" 2>/dev/null \
         && [ "$(block_state "$login" "$BEGIN2" "$END2")" = none ]; then

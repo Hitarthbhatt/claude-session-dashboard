@@ -417,6 +417,20 @@ class Screen(unittest.TestCase):
                                           "PATH": f"{bindir}:{os.environ['PATH']}"})
         self.assertEqual(log.read_text(), "tmux\n")
 
+    def test_huge_bracketed_paste_is_swallowed_whole(self):
+        f = make_session()
+        body = b"d\n a\n\n" * 40000  # 240 KB
+        self.drive([b"\x1b[200~" + body + b"\x1b[201~", b"q"])
+        self.assertTrue(f.exists())
+
+    def test_list_survives_non_utf8_output(self):
+        write_jsonl("-p", SID, [{"type": "user", "message": {"content": "日本語 title"}, "cwd": TMP}])
+        e = {**os.environ, "LC_ALL": "C", "LANG": "C", "PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0"}
+        r = subprocess.run([sys.executable, str(ROOT / "sessions_tui.py"), "--list"], env=e,
+                           capture_output=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        clear_projects()
+
     def test_paste_into_rename_is_one_line(self):
         make_session()
         status, out = self.drive([b"r", b"\x15", b"\x1b[200~line one\nline two\x1b[201~", b"\r", b"\x1b"])

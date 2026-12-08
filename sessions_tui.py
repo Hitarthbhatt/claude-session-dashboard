@@ -126,7 +126,7 @@ def edit_text(s):
                    for c in s if c.isprintable() or c in "\r\n\t\u200c\u200d" or unicodedata.category(c) == "Zs")
 
 
-CONTROL_RE = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\ud800-\udfff]")
+CONTROL_RE = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\ud800-\udfff\u202a-\u202e\u2066-\u2069]")
 
 
 def safe_text(s):
@@ -337,6 +337,8 @@ def transcript(path):
     out = []
     with open(path, encoding="utf-8", errors="replace") as f:
         for line in f:
+            if '"user"' not in line and '"assistant"' not in line:
+                continue
             try:
                 d = json.loads(line)
             except (ValueError, RecursionError):
@@ -751,7 +753,7 @@ EDIT_KEYS = {
 ESC_KEYS = {"OD": "left", "OC": "right", "OH": "home", "OF": "end", "b": "word_left", "f": "word_right", "\x7f": "kill_word", "[D": "left", "[C": "right",
             "[H": "home", "[F": "end", "[1;3D": "word_left", "[1;3C": "word_right",
             "[1;5D": "word_left", "[1;5C": "word_right", "[1;9D": "word_left", "[1;9C": "word_right",
-            "[3~": "delete"}
+            "[3~": "delete", "[1~": "home", "[7~": "home", "[4~": "end", "[8~": "end"}
 NAMED_KEYS = {b"kLFT3": "word_left", b"kRIT3": "word_right", b"kLFT5": "word_left", b"kRIT5": "word_right"}
 
 
@@ -1399,13 +1401,13 @@ class App:
                     input("\nPress Enter to go back ")
             except (KeyboardInterrupt, EOFError):
                 pass
-            finally:
+            finally:  # also when we are being terminated: leave curses in a state it can close
                 signal.signal(signal.SIGINT, old)
                 self.paging = False
-        if PASTE_ON:
-            os.write(1, b"\x1b[?2004h")
-        self.scr.clearok(True)
-        self.scr.refresh()
+                if PASTE_ON:
+                    os.write(1, b"\x1b[?2004h")
+                self.scr.clearok(True)
+                self.scr.refresh()
         curses.flushinp()
 
     def help(self):
@@ -1718,9 +1720,20 @@ class App:
         self.note(f" Exported to {clean(short_path(str(out)))}")
 
 
+def out_line(text):
+    """print() that cannot fail on a terminal or pipe that is not UTF-8."""
+    if ASCII_ONLY:
+        text = text.translate(ASCII_MAP).encode("ascii", "replace").decode()
+    try:
+        print(text)
+    except UnicodeEncodeError:
+        enc = getattr(sys.stdout, "encoding", None) or "ascii"
+        print(text.encode(enc, "replace").decode(enc))
+
+
 def print_list():
     for s in sorted(scan(), key=lambda s: -s["updated"]):
-        print(f"{s['id']}  {fmt_age(s['updated']):>5}  {s['prompts']:>4}  "
+        out_line(f"{s['id']}  {fmt_age(s['updated']):>5}  {s['prompts']:>4}  "
               f"{trunc(s['project'], 28, pad=True)}  {clean(s['title'])[:70]}")
 
 
@@ -1828,7 +1841,7 @@ def main():
             os.chdir(cwd)
         except OSError as e:
             sys.exit(f"Can't open {clean(cwd)}: {e}")
-        print(f"→ {clean(' '.join(argv))}  (in {clean(short_path(cwd))})")
+        out_line(f"→ {clean(' '.join(argv))}  (in {clean(short_path(cwd))})")
         os.execvp(argv[0], argv)
 
 
