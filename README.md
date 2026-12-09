@@ -12,7 +12,7 @@ Find, resume, rename and clean up your [Claude Code](https://claude.com/claude-c
 
 ## Install
 
-You need Python 3.8+ and Claude Code, on macOS or Linux.
+You need Python 3.8+ and Claude Code, on macOS or Linux. On Windows, use WSL and run Claude Code inside it; native Windows is not supported yet.
 
 One line, no clone needed:
 
