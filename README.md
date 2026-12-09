@@ -61,12 +61,12 @@ https://github.com/Hitarthbhatt/claude-session-dashboard
 | `Enter` | Resume in a new terminal |
 | `o` / `f` / `n` | Resume here / fork / new session in the same folder |
 | `r` | Rename, with a normal movable cursor |
-| `d` | Delete the selected or marked sessions (`Enter` confirms, `Esc` cancels) |
-| `Space` / `a` / `u` / `E` | Mark / mark all shown / unmark all / mark empty sessions |
+| `d` | Delete the selected or marked sessions (`Enter` confirms, `Esc` or any other typed key cancels) |
+| `Space` / `a` / `u` / `E` | Mark / mark all shown / unmark all / mark empty sessions (`d` only deletes marks you can see) |
 | `*` | Pin to the top |
 | `v` / `x` / `c` | Read transcript / export as Markdown / copy the resume command |
 | `/` / `p` / `s` | Search / switch project / switch sort order |
-| `?` / `R` / `Esc` | Help / re-read everything / quit |
+| `?` / `R` / `Esc` | Help / re-read everything / quit (`Esc` clears a search first) |
 
 ### Settings
 
@@ -78,16 +78,16 @@ https://github.com/Hitarthbhatt/claude-session-dashboard
 
 ## What setup.sh changes
 
-- Copies the dashboard to `~/.claude/session-dashboard/`
+- Copies the dashboard to `~/.claude/session-dashboard/` (or `$CLAUDE_CONFIG_DIR/session-dashboard/`; the installed command remembers that folder)
 - Adds `~/.local/bin/claude-sessions`
 - Adds the `/session` command in `~/.claude/commands/session.md`
-- Adds a marked `claude` function to your zsh, bash or fish config, after making a backup. Everything except `--session` goes straight to the real `claude`
+- Adds a marked `claude` function to your zsh, bash or fish config, after saving the original once as `<file>.claude-sessions.bak`. Everything except `--session` goes straight to the real `claude`. If you already have a `claude` alias or function, yours is kept and only `claude-sessions` works. On macOS with bash, a small marked block is added to your login file so it reads `.bashrc`
 
-Run it again to update. To remove it all, run `./setup.sh --uninstall`. Your sessions are never touched.
+Run it again to update (your pins are kept). It checks everything before changing anything, and refuses to touch a config file whose start and end markers are damaged. To remove it all, run `./setup.sh --uninstall`. Your sessions are never touched.
 
 ## Good to know
 
-- **Deleting is permanent.** It removes the session's file and its own folder, never your project memory.
+- **Deleting is permanent.** It removes the session's file and its own folder, never your project memory. Pasting text into the dashboard never confirms a delete.
 - Claude Code stores sessions in an undocumented format, so a future release could break parts of this.
 - Claude Code also has a built-in `/session` for cloud sessions. In local sessions, this one is used.
 
