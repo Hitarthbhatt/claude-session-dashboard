@@ -627,6 +627,26 @@ class Setup(unittest.TestCase):
                            capture_output=True, text=True)
         self.assertIn("claude-session-dashboard", r.stdout, r.stderr)
 
+    def test_slash_command_prefers_plugin_and_falls_back(self):
+        h = self.home()
+        stub = h.parent / "stub"
+        stub.mkdir()
+        log = h.parent / "claude.log"
+        md = h / ".claude/commands/session.md"
+        for code, want_md in (("1", True), ("0", False)):
+            with self.subTest(plugin_exit=code):
+                (stub / "claude").write_text(f'#!/bin/sh\necho "$@" >> "{log}"\nexit {code}\n')
+                (stub / "claude").chmod(0o755)
+                e = self.env(h)
+                e["PATH"] = f"{stub}:{e['PATH']}"
+                r = subprocess.run(["bash", str(ROOT / "setup.sh")], env=e, capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(md.exists(), want_md, r.stdout)
+                self.assertIn("plugin install session-dashboard --marketplace", log.read_text())
+        r = subprocess.run(["bash", str(ROOT / "setup.sh"), "--uninstall"], env=e, capture_output=True, text=True)
+        self.assertIn("plugin uninstall session-dashboard@claude-session-dashboard", log.read_text())
+        self.assertIn("Removed the /session plugin", r.stdout)
+
     def test_function_survives_claude_function_defined_later(self):
         # cmux defines its own claude function after .zshrc / .bashrc; --session must still work
         h = self.home()
