@@ -13,6 +13,13 @@ BEGIN2="# >>> claude session dashboard login >>>"
 END2="# <<< claude session dashboard login <<<"
 MARK="claude-session-dashboard"
 CUSTOM_DIR=""
+PLUGIN="session-dashboard"
+MARKETPLACE="${CS_MARKETPLACE:-Hitarthbhatt/claude-session-dashboard}"
+
+# claude, pointed at the same config folder as the rest of the install
+plugin_claude() {
+  if [ -n "$CUSTOM_DIR" ]; then CLAUDE_CONFIG_DIR="$CLAUDE_DIR" claude "$@"; else claude "$@"; fi
+}
 
 say()  { printf '  \033[32m✓\033[0m %s\n' "$*"; }
 warn() { printf '  \033[33m!\033[0m %s\n' "$*"; }
@@ -120,6 +127,11 @@ uninstall() {
 $(rc_candidates | awk '!seen[$0]++')
 EOF2
   if grep -qF "$MARK" "$BIN" 2>/dev/null; then rm -f "$BIN"; say "Removed $BIN"; fi
+  if command -v claude >/dev/null 2>&1 \
+      && plugin_claude plugin uninstall "$PLUGIN@claude-session-dashboard" </dev/null >/dev/null 2>&1; then
+    plugin_claude plugin marketplace remove claude-session-dashboard </dev/null >/dev/null 2>&1 || true
+    say "Removed the /session plugin"
+  fi
   for dir in "$CLAUDE_DIR" "$HOME/.claude"; do  # the default folder too: it may hold an older install
     APP_DIR="$dir/session-dashboard"
     COMMAND_FILE="$dir/commands/session.md"
@@ -215,7 +227,14 @@ install() {
   say "Command: $BIN"
 
   # ---- 3. /session inside Claude Code (only runs when you type it)
-  if [ -f "$COMMAND_FILE" ] && ! grep -qF "$MARK" "$COMMAND_FILE"; then
+  # First choice: the plugin, which runs at once even while Claude is working.
+  # Older Claude Code, or no network: the command file below (waits for the reply to end).
+  if [ -z "${CS_NO_PLUGIN:-}" ] && command -v claude >/dev/null 2>&1 \
+      && plugin_claude plugin install "$PLUGIN" --marketplace "$MARKETPLACE" -s user -y </dev/null >/dev/null 2>&1; then
+    if grep -qF "$MARK" "$COMMAND_FILE" 2>/dev/null; then rm -f "$COMMAND_FILE"; fi  # it would hide the plugin's /session
+    say "Slash command: /session (plugin: opens at once, even while Claude is working)"
+    slash=1
+  elif [ -f "$COMMAND_FILE" ] && ! grep -qF "$MARK" "$COMMAND_FILE"; then
     warn "$COMMAND_FILE already exists and is not ours. Skipped /session."
     slash=""
   elif printf '%s' "$BIN" | grep -q '["$`\\]'; then

@@ -1,0 +1,5 @@
+{
+  "name": "claude-session-dashboard",
+  "owner": { "name": "Hitarth Bhatt" },
+  "plugins": [{ "name": "session-dashboard", "source": "./plugin" }]
+}

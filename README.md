@@ -12,7 +12,15 @@ Find, resume, rename and clean up your [Claude Code](https://claude.com/claude-c
 
 ## Install
 
-You need Python 3.8+ and Claude Code, on macOS or Linux.
+You need Python 3.8+ and Claude Code, on macOS or Linux. On Windows, use WSL and run Claude Code inside it; native Windows is not supported yet.
+
+One line, no clone needed:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Hitarthbhatt/claude-session-dashboard/main/setup.sh | bash
+```
+
+Or from a clone, if you want to read the code first:
 
 ```bash
 git clone https://github.com/Hitarthbhatt/claude-session-dashboard.git
@@ -51,7 +59,7 @@ https://github.com/Hitarthbhatt/claude-session-dashboard
 | Where | Command |
 |---|---|
 | Any terminal | `claude --session` |
-| Inside Claude Code | `/session` (opens in a new terminal, uses a very short Claude reply) |
+| Inside Claude Code | `/session` (opens in a new terminal at once, even while Claude is working; uses no tokens) |
 | Scripts, or if you have a `claude` alias | `claude-sessions`, `claude-sessions --list` |
 
 ### Keys
@@ -80,10 +88,14 @@ https://github.com/Hitarthbhatt/claude-session-dashboard
 
 - Copies the dashboard to `~/.claude/session-dashboard/` (or `$CLAUDE_CONFIG_DIR/session-dashboard/`; the installed command remembers that folder)
 - Adds `~/.local/bin/claude-sessions`
-- Adds the `/session` command in `~/.claude/commands/session.md`
+- Adds `/session` as a small Claude Code plugin, so it runs at once even mid-reply. On Claude Code older than 2.1.275, or without network, it adds `~/.claude/commands/session.md` instead, which waits for the current reply to end and uses a very short Claude reply. To add only the plugin:
+
+  ```
+  /plugin install session-dashboard --marketplace Hitarthbhatt/claude-session-dashboard
+  ```
 - Adds a marked `claude` function to your zsh, bash or fish config, after saving the original once as `<file>.claude-sessions.bak`. Everything except `--session` goes straight to the real `claude`. If you already have a `claude` alias or function, yours is kept and only `claude-sessions` works. On macOS with bash, a small marked block is added to your login file so it reads `.bashrc`
 
-Run it again to update (your pins are kept). It checks everything before changing anything, and refuses to touch a config file whose start and end markers are damaged. To remove it all, run `./setup.sh --uninstall`. Your sessions are never touched.
+Run it again to update (your pins are kept). It checks everything before changing anything, and refuses to touch a config file whose start and end markers are damaged. To remove it all, run `./setup.sh --uninstall` (without a clone: `curl -fsSL https://raw.githubusercontent.com/Hitarthbhatt/claude-session-dashboard/main/setup.sh | bash -s -- --uninstall`). Your sessions are never touched.
 
 ## Good to know
 
