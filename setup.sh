@@ -269,21 +269,46 @@ RC
     else
       cat >> "$rc" <<RC
 $BEGIN
-__cs_kind="\$(type -t claude 2>/dev/null || whence -w claude 2>/dev/null || true)"
-case "\$__cs_kind" in
-  *function*|*alias*) ;;  # your own claude function or alias stays as it is: use claude-sessions
-  *)
-    function claude {
-      if [ "\${1:-}" = "--session" ] || [ "\${1:-}" = "--sessions" ]; then
-        shift
-        $q_bin "\$@"
-      else
-        command claude "\$@"
-      fi
-    }
-    ;;
-esac
-unset __cs_kind
+__cs_claude_main() {
+  if [ "\${1:-}" = "--session" ] || [ "\${1:-}" = "--sessions" ]; then
+    shift
+    $q_bin "\$@"
+  elif typeset -f __cs_prev_claude >/dev/null 2>&1; then
+    __cs_prev_claude "\$@"
+  else
+    command claude "\$@"
+  fi
+}
+# Wrap claude. A claude function made by something else (for example cmux,
+# which loads after this file) keeps working: everything but --session goes to it.
+__cs_claude_wrap() {
+  if [ -n "\${ZSH_VERSION:-}" ]; then
+    [[ -n "\${aliases[claude]-}" ]] && return 0  # your alias stays: use claude-sessions
+    if (( \${+functions[claude]} )); then
+      [[ "\$functions[claude]" == *__cs_claude_main* ]] && return 0
+      functions[__cs_prev_claude]="\$functions[claude]"
+    fi
+  else
+    alias claude >/dev/null 2>&1 && return 0
+    if declare -F claude >/dev/null 2>&1; then
+      case "\$(declare -f claude)" in *__cs_claude_main*) return 0 ;; esac
+      eval "\$(declare -f claude | sed '1s/^claude[[:space:]]*()/__cs_prev_claude ()/')"
+    fi
+  fi
+  eval 'claude() { __cs_claude_main "\$@"; }'
+}
+__cs_claude_wrap
+# Check again at the first prompt, after other shell setup has run
+if [ -n "\${ZSH_VERSION:-}" ]; then
+  __cs_claude_once() { __cs_claude_wrap; add-zsh-hook -d precmd __cs_claude_once; }
+  autoload -Uz add-zsh-hook 2>/dev/null && add-zsh-hook precmd __cs_claude_once
+else
+  __cs_claude_once() { [ -n "\${__cs_claude_done:-}" ] && return 0; __cs_claude_done=1; __cs_claude_wrap; }
+  case ";\${PROMPT_COMMAND:-};" in
+    *";__cs_claude_once;"*) ;;
+    *) PROMPT_COMMAND="__cs_claude_once\${PROMPT_COMMAND:+;\$PROMPT_COMMAND}" ;;
+  esac
+fi
 $END
 RC
     fi

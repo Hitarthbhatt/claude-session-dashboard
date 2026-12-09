@@ -627,6 +627,31 @@ class Setup(unittest.TestCase):
                            capture_output=True, text=True)
         self.assertIn("claude-session-dashboard", r.stdout, r.stderr)
 
+    def test_function_survives_claude_function_defined_later(self):
+        # cmux defines its own claude function after .zshrc / .bashrc; --session must still work
+        h = self.home()
+        stub = h.parent / "stub"
+        stub.mkdir()
+        (stub / "claude").write_text('#!/bin/sh\necho "REAL $@"\n')
+        (stub / "claude").chmod(0o755)
+        later = 'claude() { echo "OTHER $@"; command claude "$@"; }\n'
+        shells = [("bash", ".bashrc", 'eval "$PROMPT_COMMAND"\n', ["bash"])]
+        if shutil.which("zsh"):
+            shells.append(("zsh", ".zshrc", 'for f in $precmd_functions; do $f; done\n', ["zsh", "-f"]))
+        for name, rc, prompt, cmd in shells:
+            with self.subTest(shell=name):
+                e = self.env(h, shell="/bin/" + name)
+                e["PATH"] = f"{stub}:{e['PATH']}"
+                (h / rc).write_text("")
+                r = subprocess.run(["bash", str(ROOT / "setup.sh")], env=e, capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                script = (f"source ~/{rc}\n{later}{prompt}claude hi\nclaude --session --version\n"
+                          f"source ~/{rc}\nclaude again\n")
+                r = subprocess.run(cmd + ["-c", script], env=e, capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn("OTHER hi\nREAL hi\nclaude-session-dashboard", r.stdout, r.stderr)
+                self.assertIn("OTHER again\nREAL again", r.stdout, r.stderr)
+
     def test_piped_install_with_stub_curl_cleans_up(self):
         h = self.home()
         stub = h.parent / "stub"
