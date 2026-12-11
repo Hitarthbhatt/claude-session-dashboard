@@ -740,6 +740,50 @@ class SingleDashboard(unittest.TestCase):
         self.assertIsNone(t.lock_holder())
         self.assertIsNone(p.poll())
 
+    TREE = {10: "9 /bin/zsh", 9: "8 /Applications/My Term.app/Contents/MacOS/My Term", 8: "1 /sbin/launchd"}
+
+    def fake_ps(self, table):
+        return lambda pid, fields: table.get(pid, "") if fields == "ppid=,comm=" else ""
+
+    def test_mac_bundle_outermost(self):
+        self.assertEqual(t.mac_bundle("/Applications/Visual Studio Code.app/Contents/Frameworks/"
+                                      "Code Helper (Plugin).app/Contents/MacOS/Code Helper (Plugin)"),
+                         "/Applications/Visual Studio Code.app")
+        self.assertIsNone(t.mac_bundle("/bin/zsh"))
+        self.assertIsNone(t.mac_bundle("/Applications/x.apple/y"))
+
+    def test_ancestors_keep_spaces_and_stop(self):
+        with mock.patch.object(t, "ps_line", self.fake_ps(self.TREE)):
+            self.assertEqual(t.ancestors(10), [(9, "/Applications/My Term.app/Contents/MacOS/My Term"),
+                                               (8, "/sbin/launchd")])
+        with mock.patch.object(t, "ps_line", self.fake_ps({5: "5 x"})):
+            self.assertLessEqual(len(t.ancestors(5)), 20)
+
+    def test_is_stopped(self):
+        for stat, want in (("T", True), ("T+", True), ("S+", False), ("", False)):
+            with mock.patch.object(t, "ps_line", lambda pid, fields: stat):
+                self.assertEqual(t.is_stopped(1234), want, stat)
+
+    def test_raise_owner_mac(self):
+        seen = []
+        env = {k: v for k, v in os.environ.items() if k != "SSH_CONNECTION"}
+        with mock.patch.object(t, "ps_line", self.fake_ps(self.TREE)), mock.patch.object(t.sys, "platform", "darwin"), \
+                mock.patch.object(t, "run_quiet", lambda argv, wait=4: seen.append(argv)), \
+                mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(t.raise_owner(10), "My Term")
+        self.assertEqual(seen, [["open", "-a", "/Applications/My Term.app"]])
+
+    def test_raise_owner_skips_over_ssh_and_without_app(self):
+        seen = []
+        with mock.patch.object(t, "ps_line", self.fake_ps(self.TREE)), mock.patch.object(t.sys, "platform", "darwin"), \
+                mock.patch.object(t, "run_quiet", lambda argv, wait=4: seen.append(argv)):
+            with mock.patch.dict(os.environ, {"SSH_CONNECTION": "1.2.3.4 5 6.7.8.9 22"}):
+                self.assertIsNone(t.raise_owner(10))
+            with mock.patch.dict(os.environ, {"SSH_CONNECTION": ""}):
+                with mock.patch.object(t, "ps_line", self.fake_ps({10: "9 /bin/zsh", 9: "1 /sbin/launchd"})):
+                    self.assertIsNone(t.raise_owner(10))
+        self.assertEqual(seen, [])
+
     def test_unwritable_folder(self):
         bad = Path("/dev/null/x")
         with mock.patch.object(t, "APP", bad), mock.patch.object(t, "LOCK", bad / "dashboard.lock"):

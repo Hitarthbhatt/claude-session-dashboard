@@ -555,6 +555,67 @@ def lock_holder():
         os.close(fd)  # also releases a lock we got
 
 
+def ps_line(pid, fields):
+    """`ps -o fields -p pid` without its header, or "" if that fails."""
+    try:
+        r = subprocess.run(["ps", "-o", fields, "-p", str(pid)], capture_output=True, timeout=2,
+                           stdin=subprocess.DEVNULL)
+        return r.stdout.decode("utf-8", "replace").strip()
+    except Exception:
+        return ""
+
+
+def is_stopped(pid):
+    """Suspended with Ctrl+Z: it would not answer a ping."""
+    return ps_line(pid, "stat=").startswith("T")
+
+
+def ancestors(pid):
+    """[(pid, command)] of pid's parent, its parent and so on, at most 20."""
+    out = []
+    parts = ps_line(pid, "ppid=,comm=").split(None, 1)
+    p = int(parts[0]) if parts and parts[0].isdigit() else 0
+    while p > 1 and len(out) < 20:
+        parts = ps_line(p, "ppid=,comm=").split(None, 1)
+        if len(parts) < 2 or not parts[0].isdigit():
+            break
+        out.append((p, parts[1]))
+        p = int(parts[0])
+    return out
+
+
+def mac_bundle(command):
+    """The outermost .app a macOS program lives in, or None."""
+    i = command.find(".app/")
+    return command[:i + 4] if i > 0 else None
+
+
+def raise_owner(pid):
+    """Bring the app that pid runs in to the front. Returns its name, or None if none was raised."""
+    if os.environ.get("SSH_CONNECTION"):
+        return None  # the app would be on the other machine
+    try:
+        chain = ancestors(pid)
+        if sys.platform == "darwin":
+            for _, cmd in chain:
+                bundle = mac_bundle(cmd)
+                if bundle:
+                    run_quiet(["open", "-a", bundle])
+                    return os.path.basename(bundle)[:-4]
+            return None
+        if shutil.which("xdotool") and os.environ.get("DISPLAY") and os.environ.get("XDG_SESSION_TYPE") != "wayland":
+            for p, cmd in chain:
+                r = subprocess.run(["xdotool", "search", "--onlyvisible", "--pid", str(p)], capture_output=True,
+                                   timeout=2, stdin=subprocess.DEVNULL)
+                wids = r.stdout.decode("ascii", "replace").split()
+                if wids:
+                    run_quiet(["xdotool", "windowactivate", wids[0]])
+                    return os.path.basename(cmd)
+    except Exception:
+        pass
+    return None
+
+
 # ---------------------------------------------------------------- terminals
 MAC_APPS = {"ghostty": "Ghostty", "iterm": "iTerm", "wezterm": "WezTerm", "kitty": "kitty",
             "alacritty": "Alacritty", "terminal": "Terminal"}
