@@ -692,5 +692,53 @@ class Setup(unittest.TestCase):
         self.assertEqual([x for x in os.listdir(h.parent) if x.startswith("tmp")], [])
 
 
+class SingleDashboard(unittest.TestCase):
+    def setUp(self):
+        self.kids = []
+
+    def tearDown(self):
+        for p in self.kids:
+            if p.poll() is None:
+                p.kill()
+            p.wait()
+
+    def hold(self, code):
+        """A child process that runs code (with sessions_tui as t), prints ready and waits."""
+        src = f"import sys, time, fcntl, os; sys.path.insert(0, {str(ROOT)!r}); import sessions_tui as t\n{code}\n" \
+              "print('ready', flush=True); time.sleep(30)"
+        p = subprocess.Popen([sys.executable, "-c", src], env={**os.environ, "CLAUDE_CONFIG_DIR": TMP},
+                             stdout=subprocess.PIPE, stdin=subprocess.DEVNULL)
+        self.kids.append(p)
+        self.assertEqual(p.stdout.readline().strip(), b"ready")
+        return p
+
+    def test_free_lock_has_no_holder(self):
+        self.assertIsNone(t.lock_holder())
+
+    def test_holder_is_found_and_released_on_exit(self):
+        p = self.hold("t.take_lock()")
+        self.assertEqual(t.lock_holder(), p.pid)
+        p.kill()
+        p.wait()
+        self.assertIsNone(t.lock_holder())
+
+    def test_second_taker_keeps_holder_pid(self):
+        p = self.hold("t.take_lock()")
+        self.assertIsNone(t.take_lock())
+        self.assertEqual(t.LOCK.read_text().strip(), str(p.pid))
+
+    def test_holder_with_empty_file_is_none(self):
+        p = self.hold("t.APP.mkdir(parents=True, exist_ok=True); fd = os.open(t.LOCK, os.O_RDWR | os.O_CREAT); "
+                      "os.ftruncate(fd, 0); fcntl.flock(fd, fcntl.LOCK_EX)")
+        self.assertIsNone(t.lock_holder())
+        self.assertIsNone(p.poll())
+
+    def test_unwritable_folder(self):
+        bad = Path("/dev/null/x")
+        with mock.patch.object(t, "APP", bad), mock.patch.object(t, "LOCK", bad / "dashboard.lock"):
+            self.assertIsNone(t.take_lock())
+            self.assertIsNone(t.lock_holder())
+
+
 if __name__ == "__main__":
     unittest.main()

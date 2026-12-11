@@ -17,6 +17,7 @@ Environment:
 Unofficial project, not affiliated with Anthropic.
 """
 import curses
+import fcntl
 import json
 import locale
 import os
@@ -500,6 +501,55 @@ def delete_session(s):
     if UUID_RE.match(side.name) and side.is_dir() and not side.is_symlink():
         shutil.rmtree(side)  # first: if this fails, the conversation itself is still there
     p.unlink(missing_ok=True)
+
+
+# ---------------------------------------------------------------- single dashboard
+# The open dashboard holds an OS lock on LOCK and writes its PID there. The OS drops the lock
+# when the process ends or execs, so a held lock always means a live dashboard.
+LOCK = APP / "dashboard.lock"
+LOCK_FD = None
+
+
+def take_lock():
+    """Lock LOCK for this process and write its PID. Returns the fd, or None if another
+    process holds it or the folder cannot be written."""
+    try:
+        APP.mkdir(parents=True, exist_ok=True)
+        fd = os.open(LOCK, os.O_RDWR | os.O_CREAT, 0o600)  # never O_TRUNC: the holder's PID is in it
+    except OSError:
+        return None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.ftruncate(fd, 0)
+        os.write(fd, str(os.getpid()).encode())
+        return fd
+    except OSError:
+        os.close(fd)
+        return None
+
+
+def lock_holder():
+    """PID of the open dashboard, or None if there is none or its PID cannot be read."""
+    try:
+        fd = os.open(LOCK, os.O_RDONLY)
+    except OSError:
+        return None
+    try:
+        for attempt in range(2):
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                return None  # free: nobody has it
+            except OSError:
+                pass
+            os.lseek(fd, 0, 0)
+            text = os.read(fd, 32).decode("ascii", "replace").strip()
+            if text.isdigit() and int(text) > 1:
+                return int(text)
+            if not attempt:
+                time.sleep(0.2)  # locked but the PID is not written yet
+        return None
+    finally:
+        os.close(fd)  # also releases a lock we got
 
 
 # ---------------------------------------------------------------- terminals
@@ -1529,6 +1579,9 @@ class App:
                 idle += 1
                 if idle >= 2:
                     self.note("")
+                global LOCK_FD
+                if LOCK_FD is None:  # another dashboard had it: take over once that one closes
+                    LOCK_FD = take_lock()
                 self.reload(quiet=True)
                 continue
             finally:
@@ -1778,6 +1831,10 @@ def main():
         except BrokenPipeError:  # e.g. piped to head
             os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
         return
+    # SIGUSR1 comes from /session. Its handler goes in before the lock is taken: the default action kills.
+    signal.signal(signal.SIGUSR1, lambda *a: None)
+    global LOCK_FD
+    LOCK_FD = take_lock()
     signal.signal(signal.SIGHUP, lambda *a: sys.exit(129))  # closing the tab ends the process, tidily
     signal.signal(signal.SIGTERM, lambda *a: sys.exit(143))  # let curses restore the terminal
     try:
