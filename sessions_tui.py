@@ -4,7 +4,7 @@
 Usage:
   claude --session            open the dashboard (shell function added by setup.sh)
   claude-sessions             same thing, without the shell function
-  claude-sessions --launch    open the dashboard in a new terminal (used by /session)
+  claude-sessions --launch    open the dashboard in a new terminal, or bring the open one forward (used by /session)
   claude-sessions --list      print sessions as plain text
   claude-sessions --version
 
@@ -1854,7 +1854,26 @@ def print_list():
               f"{trunc(s['project'], 28, pad=True)}  {clean(s['title'])[:70]}")
 
 
+def focus_existing():
+    """If a dashboard is open, ping it and raise its app. Returns what to print, or None to open a new one."""
+    pid = lock_holder()
+    if pid is None or is_stopped(pid):
+        return None
+    try:
+        os.kill(pid, signal.SIGUSR1)
+    except OSError:
+        return None
+    app = raise_owner(pid)
+    if app:
+        return f"Session dashboard is already open in {app}. Brought it to the front."
+    return "Session dashboard is already open. Its tab is marked."
+
+
 def launch():
+    msg = focus_existing()
+    if msg:
+        print(msg)
+        return
     cmd = shell_cmd([sys.executable, os.path.abspath(__file__)])
     try:
         cwd = os.getcwd()

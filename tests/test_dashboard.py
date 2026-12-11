@@ -1,4 +1,5 @@
 """Run with: python3 -m unittest discover tests   (never touches your real sessions)"""
+import io
 import json
 import os
 import pty
@@ -783,6 +784,39 @@ class SingleDashboard(unittest.TestCase):
                 with mock.patch.object(t, "ps_line", self.fake_ps({10: "9 /bin/zsh", 9: "1 /sbin/launchd"})):
                     self.assertIsNone(t.raise_owner(10))
         self.assertEqual(seen, [])
+
+    def launch(self, holder=4242, stopped=False, app=None, kill=None):
+        kills, opened = [], []
+
+        def fake_kill(pid, sig):
+            kills.append((pid, sig))
+            if kill:
+                raise kill
+        with mock.patch.object(t, "lock_holder", return_value=holder), \
+                mock.patch.object(t, "is_stopped", return_value=stopped), \
+                mock.patch.object(t, "raise_owner", return_value=app), \
+                mock.patch.object(t.os, "kill", fake_kill), \
+                mock.patch.object(t, "open_new_terminal", lambda *a: opened.append(a) or "terminal"), \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            t.launch()
+        return out.getvalue(), kills, opened
+
+    def test_launch_goes_to_open_dashboard(self):
+        out, kills, opened = self.launch(app="cmux")
+        self.assertEqual(out.strip(), "Session dashboard is already open in cmux. Brought it to the front.")
+        self.assertEqual(kills, [(4242, signal.SIGUSR1)])
+        self.assertEqual(opened, [])
+
+    def test_launch_marks_tab_when_no_app(self):
+        out, kills, opened = self.launch(app=None)
+        self.assertEqual(out.strip(), "Session dashboard is already open. Its tab is marked.")
+        self.assertEqual(opened, [])
+
+    def test_launch_opens_new_when_none_or_stopped_or_gone(self):
+        for kw in ({"holder": None}, {"stopped": True}, {"kill": ProcessLookupError()}):
+            out, kills, opened = self.launch(**kw)
+            self.assertEqual(len(opened), 1, kw)
+            self.assertNotIn("already open", out, kw)
 
     def test_unwritable_folder(self):
         bad = Path("/dev/null/x")

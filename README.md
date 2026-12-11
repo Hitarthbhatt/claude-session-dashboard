@@ -59,7 +59,7 @@ https://github.com/Hitarthbhatt/claude-session-dashboard
 | Where | Command |
 |---|---|
 | Any terminal | `claude --session` |
-| Inside Claude Code | `/session` (opens in a new terminal at once, even while Claude is working; uses no tokens) |
+| Inside Claude Code | `/session` (opens in a new terminal at once, even while Claude is working; uses no tokens; goes to the open dashboard if there is one) |
 | Scripts, or if you have a `claude` alias | `claude-sessions`, `claude-sessions --list` |
 
 ### Keys
@@ -99,6 +99,7 @@ Run it again to update (your pins are kept). It checks everything before changin
 
 ## Good to know
 
+- Only one `/session` dashboard opens at a time. `/session` brings the open one to the front and marks its tab; inside tmux or over SSH it only marks the tab.
 - **Deleting is permanent.** It removes the session's file and its own folder, never your project memory. Pasting text into the dashboard never confirms a delete.
 - Claude Code stores sessions in an undocumented format, so a future release could break parts of this.
 - Claude Code also has a built-in `/session` for cloud sessions. In local sessions, this one is used.
