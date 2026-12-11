@@ -337,6 +337,13 @@ class Screen(unittest.TestCase):
         os.waitpid(pid, 0)
         self.fail("dashboard did not exit")
 
+    def test_ping_marks_tab_and_keeps_running(self):
+        make_session()
+        status, out = self.drive([signal.SIGUSR1, b"\x1b"])
+        self.assertEqual(status, 0, out[-2000:])  # not killed by the signal
+        self.assertIn(t.PING, out)
+        self.assertIn(b"dashboard is already open here", out)
+
     def test_rename_with_arrow_keys(self):
         make_session()
         left = [b"\x1bOD"] * 11

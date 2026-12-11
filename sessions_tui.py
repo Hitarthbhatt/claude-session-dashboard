@@ -43,6 +43,9 @@ CACHE = APP / "cache.json"
 STATE = APP / "state.json"
 CACHE_VER = 5
 REFRESH_MS = 2000  # auto-refresh interval
+# Sent to its own terminal when /session finds this dashboard open: a bell, and a desktop
+# notification (OSC 9) that marks this tab. Terminals without OSC 9 ignore it.
+PING = b"\x07\x1b]9;Claude Sessions: the session dashboard is here\x07"
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 SORTS = ["recent", "created", "prompts", "size", "title"]
 LIGHT = False  # set in main() from the terminal's real background colour
@@ -1832,7 +1835,17 @@ def main():
             os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
         return
     # SIGUSR1 comes from /session. Its handler goes in before the lock is taken: the default action kills.
-    signal.signal(signal.SIGUSR1, lambda *a: None)
+    holder = {}
+
+    def on_ping(sig, frame):
+        try:
+            os.write(1, PING)
+        except OSError:
+            pass
+        if holder.get("app"):
+            holder["app"].note(" /session: the dashboard is already open here")
+
+    signal.signal(signal.SIGUSR1, on_ping)
     global LOCK_FD
     LOCK_FD = take_lock()
     signal.signal(signal.SIGHUP, lambda *a: sys.exit(129))  # closing the tab ends the process, tidily
@@ -1847,11 +1860,11 @@ def main():
     os.environ.setdefault("ESCDELAY", "25")
     global LIGHT
     LIGHT = detect_light()
-    holder = {}
     paste = os.environ.get("TERM", "dumb") not in ("dumb", "unknown", "")
 
     def wrapped(scr):
         app = App(scr)
+        holder["app"] = app
 
         def on_stop(sig, frame):  # Ctrl+Z: give the terminal back, then take it again on fg
             if not app.paging:
