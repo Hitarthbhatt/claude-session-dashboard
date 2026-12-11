@@ -752,6 +752,9 @@ class SingleDashboard(unittest.TestCase):
                          "/Applications/Visual Studio Code.app")
         self.assertIsNone(t.mac_bundle("/bin/zsh"))
         self.assertIsNone(t.mac_bundle("/Applications/x.apple/y"))
+        # a helper app shipped inside a framework (Homebrew Python) is not the app the user sees
+        self.assertIsNone(t.mac_bundle("/opt/homebrew/Cellar/python@3.13/3.13.1/Frameworks/Python.framework/"
+                                       "Versions/3.13/Resources/Python.app/Contents/MacOS/Python"))
 
     def test_ancestors_keep_spaces_and_stop(self):
         with mock.patch.object(t, "ps_line", self.fake_ps(self.TREE)):

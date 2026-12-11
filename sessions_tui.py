@@ -585,9 +585,12 @@ def ancestors(pid):
 
 
 def mac_bundle(command):
-    """The outermost .app a macOS program lives in, or None."""
+    """The outermost .app a macOS program lives in, or None. An .app inside a .framework
+    (such as Homebrew's Python.app) is a helper, not an app the user sees."""
     i = command.find(".app/")
-    return command[:i + 4] if i > 0 else None
+    if i <= 0 or ".framework/" in command[:i]:
+        return None
+    return command[:i + 4]
 
 
 def raise_owner(pid):
