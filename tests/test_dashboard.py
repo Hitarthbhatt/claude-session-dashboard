@@ -345,6 +345,50 @@ class Screen(unittest.TestCase):
         self.assertIn(t.PING, out)
         self.assertIn(b"dashboard is already open here", out)
 
+    def test_ping_note_shows_when_idle(self):
+        make_session()
+        status, out = self.drive([lambda: time.sleep(5), signal.SIGUSR1, b"\x1b"])
+        self.assertEqual(status, 0, out[-2000:])
+        self.assertIn(b"dashboard is already open here", out)
+
+    def test_ctrl_z_lets_go_of_the_lock(self):
+        """A real Ctrl+Z, under bash job control."""
+        make_session()
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.environ.update({"TERM": "xterm-256color", "SESSIONS_THEME": "dark", "PS1": "$ "})
+            os.execv("/bin/bash", ["bash", "--norc", "--noprofile", "-i"])
+
+        out = [b""]
+
+        def until(cond, sec=5):
+            end = time.time() + sec
+            while time.time() < end:
+                if select.select([fd], [], [], 0.05)[0]:
+                    try:
+                        out[0] += os.read(fd, 65536)
+                    except OSError:
+                        return False
+                if cond():
+                    return True
+            return False
+        try:
+            os.write(fd, f"{sys.executable} {ROOT / 'sessions_tui.py'}\n".encode())
+            self.assertTrue(until(lambda: b"hello world" in out[0]), "dashboard did not draw")
+            self.assertIsNotNone(t.lock_holder())
+            os.write(fd, b"\x1a")
+            self.assertTrue(until(lambda: t.lock_holder() is None), "stopped dashboard kept the lock")
+            os.write(fd, b"fg\n")
+            self.assertTrue(until(lambda: t.lock_holder() is not None), "lock not taken back after fg")
+            os.write(fd, b"\x1b")
+            self.assertTrue(until(lambda: t.lock_holder() is None), "dashboard did not exit")
+        finally:
+            os.write(fd, b"exit\n")
+            if not until(lambda: os.waitpid(pid, os.WNOHANG)[0] != 0, 3):
+                os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
+            os.close(fd)
+
     def test_rename_with_arrow_keys(self):
         make_session()
         left = [b"\x1bOD"] * 11
@@ -523,6 +567,13 @@ class Setup(unittest.TestCase):
         self.assertEqual(rc.read_text(), "export A=1\n")
         self.assertFalse((h / ".local/bin/claude-sessions").exists())
         self.assertFalse((h / ".claude/commands/session.md").exists())
+
+    def test_uninstall_removes_lock_and_folder(self):
+        h = self.home()
+        self.assertEqual(self.run_setup(h).returncode, 0)
+        (h / ".claude/session-dashboard/dashboard.lock").write_text("123")
+        self.assertEqual(self.run_setup(h, "--uninstall").returncode, 0)
+        self.assertFalse((h / ".claude/session-dashboard").exists())
 
     def test_damaged_markers_change_nothing(self):
         for bad in ("# >>> claude session dashboard >>>\nkeep me\n",
@@ -797,12 +848,26 @@ class SingleDashboard(unittest.TestCase):
                 raise kill
         with mock.patch.object(t, "lock_holder", return_value=holder), \
                 mock.patch.object(t, "is_stopped", return_value=stopped), \
+                mock.patch.object(t, "is_dashboard", return_value=True), \
                 mock.patch.object(t, "raise_owner", return_value=app), \
                 mock.patch.object(t.os, "kill", fake_kill), \
                 mock.patch.object(t, "open_new_terminal", lambda *a: opened.append(a) or "terminal"), \
                 mock.patch("sys.stdout", new_callable=io.StringIO) as out:
             t.launch()
         return out.getvalue(), kills, opened
+
+    def test_launch_never_signals_other_programs(self):
+        other = subprocess.Popen(["sleep", "30"])
+        self.kids.append(other)
+        for pid in (other.pid, 99999999999999999999):
+            with mock.patch.object(t, "lock_holder", return_value=pid), \
+                    mock.patch.object(t, "raise_owner", return_value=None), \
+                    mock.patch.object(t, "open_new_terminal", return_value="terminal"), \
+                    mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                t.launch()
+            self.assertNotIn("already open", out.getvalue(), pid)
+        time.sleep(0.2)
+        self.assertIsNone(other.poll())
 
     def test_launch_goes_to_open_dashboard(self):
         out, kills, opened = self.launch(app="cmux")

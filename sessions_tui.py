@@ -565,6 +565,11 @@ def ps_line(pid, fields):
         return ""
 
 
+def is_dashboard(pid):
+    """The PID in the lock file is this program. False if ps cannot tell: never signal a stranger."""
+    return "sessions_tui" in ps_line(pid, "args=")
+
+
 def is_stopped(pid):
     """Suspended with Ctrl+Z: it would not answer a ping."""
     return ps_line(pid, "stat=").startswith("T")
@@ -899,6 +904,7 @@ class App:
         self.paging = False
         self.partial = b""
         self.opened = (None, 0)  # last key that opened a window, and when
+        self.pinged = False  # /session just pinged: keep its note on screen
 
     def read_state(self):
         return {"pinned": sorted(set(load_state()["pinned"]) ^ self.unsaved_pins)}
@@ -1644,6 +1650,8 @@ class App:
                 if fails > 50:
                     sys.exit(129)  # the terminal is gone
                 idle += 1
+                if self.pinged:
+                    self.pinged, idle = False, 0
                 if idle >= 2:
                     self.note("")
                 global LOCK_FD
@@ -1860,7 +1868,7 @@ def print_list():
 def focus_existing():
     """If a dashboard is open, ping it and raise its app. Returns what to print, or None to open a new one."""
     pid = lock_holder()
-    if pid is None or is_stopped(pid):
+    if pid is None or not is_dashboard(pid) or is_stopped(pid):
         return None
     try:
         os.kill(pid, signal.SIGUSR1)
@@ -1927,6 +1935,7 @@ def main():
             pass
         if holder.get("app"):
             holder["app"].note(" /session: the dashboard is already open here")
+            holder["app"].pinged = True
 
     signal.signal(signal.SIGUSR1, on_ping)
     global LOCK_FD
@@ -1954,11 +1963,18 @@ def main():
                 if PASTE_ON:
                     os.write(1, b"\x1b[?2004l")
                 curses.endwin()
+            global LOCK_FD
+            if LOCK_FD is not None:  # stopped: let /session find another dashboard
+                os.close(LOCK_FD)
+                LOCK_FD = None
             signal.signal(signal.SIGTSTP, signal.SIG_DFL)
             os.kill(os.getpid(), signal.SIGTSTP)
 
         def on_cont(sig, frame):
+            global LOCK_FD
             signal.signal(signal.SIGTSTP, on_stop)
+            if LOCK_FD is None:
+                LOCK_FD = take_lock()
             if app.paging:
                 return
             if PASTE_ON:
