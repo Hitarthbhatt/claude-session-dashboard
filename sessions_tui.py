@@ -10,8 +10,8 @@ Usage:
 
 Environment:
   SESSIONS_THEME=light|dark   skip background colour detection
-  SESSIONS_TERMINAL=<name>    force a terminal: tmux, cmux, ghostty, iterm, terminal,
-                              wezterm, kitty, alacritty, gnome-terminal, konsole, xterm, here
+  SESSIONS_TERMINAL=<name>    terminal for --launch: tmux, cmux, ghostty, iterm, terminal,
+                              wezterm, kitty, alacritty, gnome-terminal, konsole, xterm
   CLAUDE_CONFIG_DIR           respected, defaults to ~/.claude
 
 Unofficial project, not affiliated with Anthropic.
@@ -86,10 +86,9 @@ def detect_light():
 
 HELP = """
   Navigation      ↑/↓ j/k   PgUp/PgDn   g/G top/bottom
-  Open            Enter     resume in a new terminal
-                  o         resume here, in this terminal (closes dashboard)
-                  f         fork session into a new terminal
-                  n         new Claude session in this session's folder
+  Open            Enter     resume here: the chat takes this tab (o does the same)
+                  f         fork the session here
+                  n         new Claude session here, in this session's folder
   Manage          r         rename
                   d         delete selected (or all marked)
                   space     mark / unmark      a  mark all shown
@@ -998,7 +997,6 @@ class App:
         self.resumed = False  # set after Ctrl+Z and fg
         self.paging = False
         self.partial = b""
-        self.opened = (None, 0)  # last key that opened a window, and when
         self.pinged = False  # /session just pinged: keep its note on screen
 
     def read_state(self):
@@ -1272,7 +1270,7 @@ class App:
         self.puts(y, w - 2 - sum(len(t) for t, _ in pos), pos)
 
         # key chips, lowest priority dropped first when narrow
-        keys = [("⏎", "open"), ("o", "here"), ("f", "fork"), ("n", "new"), ("r", "rename"),
+        keys = [("⏎", "open"), ("f", "fork"), ("n", "new"), ("r", "rename"),
                 ("d", "delete"), ("␣", "mark"), ("/", "search"), ("*", "pin"), ("v", "read"),
                 ("p", "project"), ("s", "sort")]
         self.chips(h - 1, w, keys, [("?", "help"), ("esc", "quit")])
@@ -1682,8 +1680,9 @@ class App:
                 return
 
     # -- actions
-    def open_session(self, cwd, argv, title, here=False):
-        """Run argv in a new terminal, or in this one. True means the dashboard should close."""
+    def open_session(self, cwd, argv):
+        """Let argv take over this terminal, so no dashboard stays open behind a chat.
+        True means the dashboard should close."""
         if not cwd:
             self.note(" No folder is recorded for this session. Can't open it.", True)
             return False
@@ -1693,18 +1692,7 @@ class App:
         if not shutil.which("claude"):
             self.note(" claude command missing from PATH. Is Claude Code installed?", True)
             return False
-        if not here:
-            cmd = shell_cmd(argv)
-            self.note(" Opening…")
-            self.draw()
-            used = open_new_terminal(cmd, cwd, title)
-            warn = bad_terminal_setting()
-            if used:
-                self.note(f" {warn}Opened '{title}' in {MAC_APPS.get(used, used)}")
-                return False
-            if warn:
-                self.note(" " + warn.strip(), True)
-        self.exec_after = (cwd, argv)  # no other terminal available: use this one
+        self.exec_after = (cwd, argv)
         return True
 
     def targets(self):
@@ -1763,11 +1751,6 @@ class App:
                 continue
             if self.too_small() and ch not in ("q", "Q", "\x1b"):
                 continue  # nothing is visible to act on
-            if ch in ("\n", "\r", curses.KEY_ENTER, "f", "n") and ch == self.opened[0] \
-                    and time.time() - self.opened[1] < 0.8:
-                self.opened = (ch, time.time())
-                continue  # the key is being held down: one window is enough
-            self.opened = (None, 0)
             s = self.cur()
             n = len(self.view)
             h, _ = self.scr.getmaxyx()
@@ -1890,16 +1873,11 @@ class App:
                               + (f", kept {len(used)} that just changed" if used else ""), bool(errs or used))
             elif ch in ("\n", "\r", curses.KEY_ENTER, "o", "f") and s:
                 argv = ["claude", "--resume", s["id"]] + (["--fork-session"] if ch == "f" else [])
-                title = ("fork: " if ch == "f" else "") + trunc(s["title"], 40)
-                if self.open_session(s["cwd"], argv, title, here=ch == "o"):
+                if self.open_session(s["cwd"], argv):
                     return
-                curses.flushinp()
-                self.opened = (ch, time.time())
             elif ch == "n" and s:
-                if self.open_session(s["cwd"], ["claude"], "new: " + os.path.basename(s["cwd"] or "")):
+                if self.open_session(s["cwd"], ["claude"]):
                     return
-                curses.flushinp()
-                self.opened = (ch, time.time())
             elif ch == "c" and s:
                 if not (s["cwd"] or "").isprintable():  # would act as key presses when pasted
                     self.note(" Not copied: the folder name has control characters.", True)
@@ -1986,7 +1964,7 @@ def launch():
     except OSError:  # the folder was deleted
         cwd = str(HOME)
     used = open_new_terminal(cmd, cwd, "Claude Sessions")
-    print(f"Session dashboard opened in {MAC_APPS.get(used, used)}." if used else
+    print(bad_terminal_setting() + f"Session dashboard opened in {MAC_APPS.get(used, used)}." if used else
           "No terminal could be opened from here. Run `claude --session` in a terminal instead.")
 
 

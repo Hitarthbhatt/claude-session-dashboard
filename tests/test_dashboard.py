@@ -399,6 +399,26 @@ class Screen(unittest.TestCase):
                 os.waitpid(pid, 0)
             os.close(fd)
 
+    def stand_ins(self):
+        """A folder of fake programs that only log how they were called, and a reader of that log."""
+        d = Path(tempfile.mkdtemp(dir=TMP))
+        for name in ("claude", "tmux", "cmux", "open", "osascript", "xterm"):
+            (d / name).write_text(f'#!/bin/sh\necho "{name} $* in $(pwd -P)" >> "{d}/log"\n')
+            (d / name).chmod(0o755)
+        return d, lambda: (d / "log").read_text().splitlines() if (d / "log").exists() else []
+
+    def test_chats_open_in_the_dashboards_own_tab(self):
+        """Opening a chat never makes a new window, so no dashboard is left behind."""
+        make_session()
+        here = os.path.realpath(TMP)
+        for key, args in ((b"\r", f"--resume {SID}"), (b"o", f"--resume {SID}"),
+                          (b"f", f"--resume {SID} --fork-session"), (b"n", "")):
+            d, log = self.stand_ins()
+            status, out = self.drive([key], {"PATH": f"{d}:{os.environ['PATH']}", "TMUX": "x",
+                                             "CMUX_WORKSPACE_ID": "x", "SESSIONS_TERMINAL": "tmux"})
+            self.assertEqual(status, 0, out[-2000:])
+            self.assertEqual(log(), [f"claude {args} in {here}"], key)
+
     def test_rename_with_arrow_keys(self):
         make_session()
         left = [b"\x1bOD"] * 11
@@ -468,16 +488,12 @@ class Screen(unittest.TestCase):
         self.assertIn(b"Can't use this terminal", out)
         self.assertTrue(f.exists())
 
-    def test_held_enter_opens_one_window(self):
+    def test_held_enter_opens_one_chat(self):
         make_session()
-        bindir = Path(tempfile.mkdtemp(dir=TMP))
-        log = bindir / "log"
-        for name in ("claude", "tmux"):
-            (bindir / name).write_text(f'#!/bin/sh\necho {name} >> "{log}"\n')
-            (bindir / name).chmod(0o755)
+        d, log = self.stand_ins()
         self.drive([b"\r"] * 5 + [b"q"], {"TMUX": "x", "SESSIONS_TERMINAL": "tmux",
-                                          "PATH": f"{bindir}:{os.environ['PATH']}"})
-        self.assertEqual(log.read_text(), "tmux\n")
+                                          "PATH": f"{d}:{os.environ['PATH']}"})
+        self.assertEqual([l.split()[0] for l in log()], ["claude"])
 
     def test_huge_bracketed_paste_is_swallowed_whole(self):
         f = make_session()
@@ -534,7 +550,7 @@ class Screen(unittest.TestCase):
         status, out = self.drive([b"/", b"zzz", b"\r", b"\x1b", b"\x1b"])
         self.assertEqual(status, 0)
 
-    def test_enter_without_any_terminal_resumes_here(self):
+    def test_enter_shows_claude_in_this_terminal(self):
         make_session()
         bindir = Path(TMP) / "bin"
         bindir.mkdir(exist_ok=True)
@@ -978,6 +994,12 @@ class SingleDashboard(unittest.TestCase):
             out, kills, opened = self.launch(**kw)
             self.assertEqual(len(opened), 1, kw)
             self.assertNotIn("already open", out, kw)
+
+    def test_launch_warns_about_an_unknown_terminal_setting(self):
+        with mock.patch.dict(os.environ, {"SESSIONS_TERMINAL": "nonsense"}):
+            out, kills, opened = self.launch(holder=None)
+        self.assertIn("'nonsense' is not a known terminal", out)
+        self.assertIn("Session dashboard opened in Terminal.", out)
 
     def test_unwritable_folder(self):
         bad = Path("/dev/null/x")

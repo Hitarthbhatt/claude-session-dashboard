@@ -254,18 +254,23 @@ def e5_two_dashboards(w):
     return "second took over the lock"
 
 
-def e6_resume_here(w):
-    d = Dash(w)
-    check(d.ready(), "dashboard did not start")
-    d.send(b"o")
-    end = time.time() + 5
-    while time.time() < end and not any(l.startswith("claude --resume") for l in w.lines()):
-        time.sleep(0.05)
-    check(any(l.startswith(f"claude --resume {SID}") for l in w.lines()), f"claude not run: {w.lines()}")
-    check(d.alive(), "process ended instead of becoming claude")
-    w.clear_log()
-    opens_new(w, w.launch())
-    return "exec released the lock"
+def e6_open_chat(w):
+    """A chat takes over the dashboard's own tab, so no dashboard stays open behind it."""
+    for key, args in ((b"\r", f"claude --resume {SID}"), (b"f", f"claude --resume {SID} --fork-session")):
+        d = Dash(w)
+        check(d.ready(), "dashboard did not start")
+        w.clear_log()
+        d.send(key)
+        end = time.time() + 5
+        while time.time() < end and not w.lines():
+            time.sleep(0.05)
+        time.sleep(0.3)
+        check(w.lines() == [args], f"{key!r}: expected only {args!r}, got {w.lines()}")
+        check(d.alive(), "process ended instead of becoming claude")
+        w.clear_log()
+        opens_new(w, w.launch())
+        d.kill()
+    return "chat replaced the dashboard, /session opens a fresh one"
 
 
 def e7_startup_race(w):
@@ -362,7 +367,7 @@ def e11_other_tab(w):
     return "switched tab in " + ", ".join(Path(a).name for a, _ in cases)
 
 
-SCENARIOS = [e1_no_dashboard, e2_one_dashboard, e3_killed, e4_stopped, e5_two_dashboards, e6_resume_here,
+SCENARIOS = [e1_no_dashboard, e2_one_dashboard, e3_killed, e4_stopped, e5_two_dashboards, e6_open_chat,
              e7_startup_race, e8_unwritable, e9_foreign_holder, e10_installed, e11_other_tab]
 
 

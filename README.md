@@ -5,7 +5,8 @@ Find, resume, rename and clean up your [Claude Code](https://claude.com/claude-c
 ![The dashboard showing a list of demo sessions with a preview pane](docs/screenshot.png)
 
 - **See everything:** every session from every project, with a preview of its prompts
-- **Open anywhere:** resume in a new cmux, tmux, Ghostty, iTerm, Terminal, WezTerm, kitty or Alacritty window, or in the current terminal if none is available
+- **Open in place:** a chat takes over the dashboard's own tab, so no dashboard is left behind
+- **Works in your terminal:** `/session` opens the dashboard in a new cmux, tmux, Ghostty, iTerm, Terminal, WezTerm, kitty or Alacritty window
 - **Stay tidy:** rename, pin, bulk delete, and find empty sessions
 - **Live:** the list refreshes every 2 seconds and stops when you close it
 - **Local:** plain Python, no packages to install, no network calls, no background service
@@ -66,8 +67,8 @@ https://github.com/Hitarthbhatt/claude-session-dashboard
 
 | Key | Action |
 |---|---|
-| `Enter` | Resume in a new terminal |
-| `o` / `f` / `n` | Resume here / fork / new session in the same folder |
+| `Enter` | Resume in this tab; the chat replaces the dashboard |
+| `f` / `n` | Fork / new session in the same folder, also in this tab |
 | `r` | Rename, with a normal movable cursor |
 | `d` | Delete the selected or marked sessions (`Enter` confirms, `Esc` or any other typed key cancels) |
 | `Space` / `a` / `u` / `E` | Mark / mark all shown / unmark all / mark empty sessions (`d` only deletes marks you can see) |
@@ -80,7 +81,7 @@ https://github.com/Hitarthbhatt/claude-session-dashboard
 
 | Variable | Effect |
 |---|---|
-| `SESSIONS_TERMINAL` | Prefer one terminal, for example `ghostty`, `iterm`, `terminal`, `tmux`, or `here` for the current one |
+| `SESSIONS_TERMINAL` | The terminal `/session` opens the dashboard in, for example `ghostty`, `iterm`, `terminal` or `tmux` |
 | `SESSIONS_THEME` | `light` or `dark`. Detected from your terminal by default |
 | `CLAUDE_CONFIG_DIR` | Used if you keep Claude Code's files somewhere other than `~/.claude` |
 
