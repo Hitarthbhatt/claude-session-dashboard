@@ -67,7 +67,7 @@ https://github.com/Hitarthbhatt/claude-session-dashboard
 
 | Key | Action |
 |---|---|
-| `Enter` | Resume in this tab; the chat replaces the dashboard |
+| `Enter` or `o` | Resume in this tab; the chat replaces the dashboard |
 | `f` / `n` | Fork / new session in the same folder, also in this tab |
 | `r` | Rename, with a normal movable cursor |
 | `d` | Delete the selected or marked sessions (`Enter` confirms, `Esc` or any other typed key cancels) |

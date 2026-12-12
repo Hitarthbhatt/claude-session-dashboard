@@ -590,10 +590,10 @@ def ancestors(pid):
 
 
 def mac_bundle(command):
-    """The outermost .app a macOS program lives in, or None. An .app inside a .framework
-    (such as Homebrew's Python.app) is a helper, not an app the user sees."""
+    """The outermost .app a macOS program lives in, or None. A program inside a .framework
+    (such as the Python of Homebrew or Xcode) is a helper, not an app the user sees."""
     i = command.find(".app/")
-    if i <= 0 or ".framework/" in command[:i]:
+    if i <= 0 or ".framework/" in command:
         return None
     return command[:i + 4]
 
@@ -607,6 +607,7 @@ repeat with w in windows
 repeat with t in tabs of w
 if tty of t is item 1 of argv then
 set selected of t to true
+set miniaturized of w to false
 set index of w to 1
 activate
 return
@@ -639,10 +640,13 @@ def own_terminal():
     """The terminal this process runs in, by its parent processes: "tmux", "cmux", "wezterm", "kitty",
     "terminal", "iterm" or None. Not by variables: an app started from a shell inherits them."""
     for _, cmd in ancestors(os.getpid()):
-        name = os.path.basename(mac_bundle(cmd) or cmd).lower()
+        app = mac_bundle(cmd)
+        name = os.path.basename(app or cmd).lower()
         for known in ("tmux", "cmux", "wezterm", "kitty", "terminal", "iterm"):  # iTerm: iTermServer-3.x
             if name.startswith(known):
                 return known
+        if app or name.startswith(tuple(LINUX_ARGS)):
+            return None  # some other terminal; any further up is only where it was started from
     return None
 
 
@@ -733,7 +737,7 @@ TERM_PROGRAMS = {"ghostty": "ghostty", "iTerm.app": "iterm", "Apple_Terminal": "
 TERM_ENVS = {"KITTY_WINDOW_ID": "kitty", "ALACRITTY_WINDOW_ID": "alacritty", "ALACRITTY_SOCKET": "alacritty",
              "WEZTERM_PANE": "wezterm", "GHOSTTY_RESOURCES_DIR": "ghostty", "KONSOLE_VERSION": "konsole",
              "GNOME_TERMINAL_SCREEN": "gnome-terminal", "ITERM_SESSION_ID": "iterm"}
-KNOWN_TERMINALS = set(MAC_APPS) | set(LINUX_ARGS) | {"tmux", "cmux", "here"}
+KNOWN_TERMINALS = set(MAC_APPS) | set(LINUX_ARGS) | {"tmux", "cmux"}
 
 
 def current_terminal():
@@ -769,8 +773,6 @@ def mac_app(name):
 def available_terminals():
     """Usable terminals, best first: the one we are in, then anything else installed."""
     forced = os.environ.get("SESSIONS_TERMINAL", "").strip().lower()
-    if forced == "here":
-        return []
     found = []
     if os.environ.get("TMUX") and shutil.which("tmux"):
         found.append("tmux")
@@ -817,18 +819,17 @@ def run_quiet(argv, wait=4):
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def open_in(name, cmd, cwd, title):
-    """Run cmd in a new window of the named terminal. Raises on failure."""
+def open_in(name, cmd, cwd):
+    """Run cmd in a new window of the named terminal. Raises on failure.
+    The window gets no name: a fixed one would stay after a chat replaces the dashboard."""
     if name == "cmux":
-        run_quiet([cmux_bin(), "new-workspace", "--name", title, "--cwd", cwd,
-                   "--command", cmd, "--focus", "true"])
+        run_quiet([cmux_bin(), "new-workspace", "--cwd", cwd, "--command", cmd, "--focus", "true"])
         return
     script = write_launcher(cmd, cwd)
     try:
         if name == "tmux":
-            # tmux expands #(...) in names and folders; ## is a literal #
-            argv = ["tmux", "new-window", "-n", title[:30].replace("#", "##"), "-c",
-                    cwd.replace("#", "##"), shlex.quote(script)]
+            # tmux expands #(...) in folders; ## is a literal #
+            argv = ["tmux", "new-window", "-c", cwd.replace("#", "##"), shlex.quote(script)]
         elif sys.platform == "darwin":
             app = mac_app(name)
             if name in MAC_ARGS:
@@ -851,11 +852,11 @@ def open_in(name, cmd, cwd, title):
         raise
 
 
-def open_new_terminal(cmd, cwd, title):
+def open_new_terminal(cmd, cwd):
     """Try every available terminal in turn. Returns the one that worked, or None."""
     for name in available_terminals():
         try:
-            open_in(name, cmd, cwd, title)
+            open_in(name, cmd, cwd)
             return name
         except Exception:
             continue
@@ -1943,6 +1944,8 @@ def focus_existing():
     pid = lock_holder()
     if pid is None or not is_dashboard(pid) or is_stopped(pid):
         return None
+    if lock_holder() != pid:  # those checks take a while; a chat may have replaced it
+        return None
     try:
         os.kill(pid, signal.SIGUSR1)
     except OSError:
@@ -1963,9 +1966,36 @@ def launch():
         cwd = os.getcwd()
     except OSError:  # the folder was deleted
         cwd = str(HOME)
-    used = open_new_terminal(cmd, cwd, "Claude Sessions")
-    print(bad_terminal_setting() + f"Session dashboard opened in {MAC_APPS.get(used, used)}." if used else
-          "No terminal could be opened from here. Run `claude --session` in a terminal instead.")
+    used = open_new_terminal(cmd, cwd)
+    out_line(bad_terminal_setting() + (
+        f"Session dashboard opened in {MAC_APPS.get(used, used)}." if used else
+        "No terminal could be opened from here. Run `claude --session` in a terminal instead."))
+
+
+def become(cwd, argv):
+    """Replace this dashboard with argv, in the same terminal. Does not return."""
+    global LOCK_FD
+    for sig in (signal.SIGINT, signal.SIGTSTP, signal.SIGCONT):
+        signal.signal(sig, signal.SIG_DFL)  # our handlers are for the screen, which is closed by now
+    if os.environ.get("CLAUDE_CONFIG_DIR"):
+        os.environ["CLAUDE_CONFIG_DIR"] = str(CLAUDE_DIR)  # a relative one would break after chdir
+    try:
+        os.chdir(cwd)
+    except OSError as e:
+        sys.exit(f"Can't open {clean(cwd)}: {e}")
+    out_line(f"→ {clean(' '.join(argv))}  (in {clean(short_path(cwd))})")
+    if LOCK_FD is not None:
+        os.close(LOCK_FD)
+        LOCK_FD = None
+    # A /session that saw the lock just before may still send its ping, and that would kill the chat:
+    # take it here. Also drop what was typed meanwhile, such as the second Enter of a double press.
+    time.sleep(0.15)
+    import termios
+    termios.tcflush(0, termios.TCIFLUSH)
+    try:
+        os.execvp(argv[0], argv)
+    except OSError as e:
+        sys.exit(f"Can't start {argv[0]}: {e.strerror}")
 
 
 def main():
@@ -2062,11 +2092,12 @@ def main():
             global PASTE_ON
             PASTE_ON = True
             os.write(1, b"\x1b[?2004h")  # bracketed paste: pasted text arrives marked as a paste
+            os.write(1, b"\x1b]2;Claude Sessions\x07")  # tab title, until a chat sets its own
         try:
             app.run()
         finally:
             if paste:
-                os.write(1, b"\x1b[?2004l")
+                os.write(1, b"\x1b[?2004l\x1b]2;\x07")
         holder["exec"] = app.exec_after
 
     try:
@@ -2077,15 +2108,7 @@ def main():
         sys.exit(f"Can't use this terminal (TERM={clean(os.environ.get('TERM'))}): {e}. "
                  "Use `claude-sessions --list` instead.")
     if holder.get("exec"):
-        cwd, argv = holder["exec"]
-        if os.environ.get("CLAUDE_CONFIG_DIR"):
-            os.environ["CLAUDE_CONFIG_DIR"] = str(CLAUDE_DIR)  # a relative one would break after chdir
-        try:
-            os.chdir(cwd)
-        except OSError as e:
-            sys.exit(f"Can't open {clean(cwd)}: {e}")
-        out_line(f"→ {clean(' '.join(argv))}  (in {clean(short_path(cwd))})")
-        os.execvp(argv[0], argv)
+        become(*holder["exec"])
 
 
 if __name__ == "__main__":
