@@ -53,11 +53,16 @@ The fix must work in any terminal app, not only cmux.
    OSC 777 is left out: terminals that support both (Ghostty, WezTerm) would show two notifications.
    **3b. Switch tab (added 2026-12-12 after real use).** Raising an app does nothing when Claude and
    the dashboard are two tabs of the same app. The dashboard knows its own tab from its environment,
-   so when pinged it runs its terminal's own command: tmux, cmux, WezTerm, kitty (remote control on).
+   so when pinged it runs its terminal's own command: tmux, cmux, WezTerm, kitty (remote control on),
+   and for Terminal and iTerm a short AppleScript that finds the tab by its tty. An app may script
+   itself without a permission, and the dashboard runs inside that app (checked in Terminal).
+   Which terminal it is comes from its parent processes, not from variables: an app started from a
+   cmux or tmux shell inherits that shell's variables.
    Other terminals keep the bell and the notification.
 4. **Raise.** Walk up the dashboard's parent processes (`ps -o ppid=,comm=`).
    - macOS: the first ancestor whose path contains `.app/Contents/MacOS/` is the
-     owning app. Run `open -a <that .app>`. No permission needed.
+     owning app. Activate that exact process by PID (`NSRunningApplication`), because `open -a`
+     may pick another running copy; `open -a <that .app>` is the fallback. No permission needed.
    - Linux: if `xdotool` is installed and the session is X11, activate the window
      of the first ancestor that has one. Otherwise skip this step.
    - No app found (inside tmux or screen, over SSH): skip this step. The bell

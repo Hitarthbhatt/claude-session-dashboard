@@ -96,13 +96,13 @@ class World:
 class Dash:
     """A real dashboard in a pseudo-terminal."""
 
-    def __init__(self, world, argv=None, config=True, extra=None):
+    def __init__(self, world, argv=None, config=True, extra=None, exe=None):
         argv = argv or [sys.executable, str(SCRIPT)]
         env = {**world.env(config), **(extra or {})}
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
             os.chdir(world.work)
-            os.execve(argv[0], argv, env)
+            os.execve(exe or argv[0], argv, env)
         self.out = b""
         self.status = None
         self._stop = False
@@ -330,21 +330,36 @@ def e10_installed(w):
     return "installed copy goes to the open one"
 
 
+def inside(w, app):
+    """Arguments for a dashboard that is the child of a process `ps` calls `app`."""
+    path = w.root / "apps" / app
+    path.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy("/bin/bash", path)
+    return {"argv": [str(path), "-c", f'"{sys.executable}" "{SCRIPT}"; exit $?'],
+            # macOS goes by argv[0] and kills copies of system programs; Linux goes by the file name
+            "exe": "/bin/bash" if sys.platform == "darwin" else str(path)}
+
+
 def e11_other_tab(w):
-    """Both in one app: raising it changes nothing, so the dashboard must switch to its own tab."""
-    for extra, want in (({"CMUX_WORKSPACE_ID": "ws-1", "CMUX_SURFACE_ID": "sf-1"},
-                         "cmux select-workspace --workspace ws-1"),
-                        ({"TMUX": "/tmp/none,1,0", "TMUX_PANE": "%9"}, "tmux select-window -t %9")):
-        d = Dash(w, extra=extra)
-        check(d.ready(), "dashboard did not start")
+    """Both in one app: raising it changes nothing, so the dashboard must switch to its own tab.
+    Every case also has the variables of another terminal, as when an app is started from cmux."""
+    leaked = {"CMUX_WORKSPACE_ID": "ws-1", "CMUX_SURFACE_ID": "sf-1", "TMUX": "/tmp/none,1,0", "TMUX_PANE": "%9"}
+    cases = [("cmux", "cmux select-workspace --workspace ws-1"), ("tmux", "tmux select-window -t %9")]
+    if sys.platform == "darwin":
+        cases.append(("Terminal.app/Contents/MacOS/Terminal", "end run /dev/ttys"))
+    for app, want in cases:
+        d = Dash(w, extra=leaked, **inside(w, app))
+        check(d.ready(), f"dashboard did not start in {app}")
         w.clear_log()
         goes_to_open(w, d, w.launch())
         end = time.time() + 3
-        while time.time() < end and want not in w.lines():
+        while time.time() < end and not any(l.startswith(want) for l in w.lines()):
             time.sleep(0.05)
-        check(want in w.lines(), f"tab not switched: {w.lines()}")
+        check(any(l.startswith(want) for l in w.lines()), f"{app}: tab not switched: {w.lines()}")
+        others = [c for c in ("cmux", "tmux") if c != app and any(l.startswith(c + " ") for l in w.lines())]
+        check(not others, f"{app}: also asked {others}")
         closes_cleanly(d)
-    return "switched to its own cmux workspace / tmux window"
+    return "switched tab in " + ", ".join(Path(a).name for a, _ in cases)
 
 
 SCENARIOS = [e1_no_dashboard, e2_one_dashboard, e3_killed, e4_stopped, e5_two_dashboards, e6_resume_here,

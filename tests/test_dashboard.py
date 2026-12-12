@@ -16,7 +16,8 @@ from unittest import mock
 
 TMP = tempfile.mkdtemp()
 os.environ["CLAUDE_CONFIG_DIR"] = TMP
-for _k in ("TMUX", "TMUX_PANE", "CMUX_WORKSPACE_ID", "CMUX_SURFACE_ID", "WEZTERM_PANE", "KITTY_LISTEN_ON"):
+for _k in ("TMUX", "TMUX_PANE", "CMUX_WORKSPACE_ID", "CMUX_SURFACE_ID", "WEZTERM_PANE", "KITTY_LISTEN_ON",
+           "TERM_PROGRAM"):
     os.environ.pop(_k, None)  # a pinged dashboard switches to its tab: never move the real terminal
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -823,31 +824,78 @@ class SingleDashboard(unittest.TestCase):
         with mock.patch.object(t, "ps_line", self.fake_ps({5: "5 x"})):
             self.assertLessEqual(len(t.ancestors(5)), 20)
 
+    def focus(self, parents, env, platform="darwin"):
+        """The commands focus_self() runs when the dashboard's parent processes are `parents`."""
+        seen = []
+
+        def run(argv, wait=4):
+            seen.append(argv)
+            raise OSError("one failing command must not stop the others")
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(t, "run_quiet", run), \
+                mock.patch.object(t, "ancestors", lambda pid: list(enumerate(parents, 100))), \
+                mock.patch.object(t.sys, "platform", platform), \
+                mock.patch.object(t.os, "ttyname", lambda fd: "/dev/ttys042"), \
+                mock.patch.object(t.shutil, "which", lambda n: f"/b/{n}"):
+            t.focus_self()
+        return seen
+
+    CMUX = "/Applications/cmux.app/Contents/MacOS/cmux"
+    TERMINAL = "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal"
+
     def test_focus_self_switches_to_its_own_tab(self):
-        cases = [
-            ({"CMUX_WORKSPACE_ID": "W", "CMUX_SURFACE_ID": "S"},
-             [["/b/cmux", "select-workspace", "--workspace", "W"],
-              ["/b/cmux", "focus-panel", "--panel", "S", "--workspace", "W"]]),
-            # inside tmux the outer terminal's variables can be stale, so only tmux is asked
-            ({"TMUX": "/tmp/x,1,0", "TMUX_PANE": "%3", "CMUX_WORKSPACE_ID": "W"},
+        sh = ["-/bin/zsh", "/usr/bin/login"]
+        cmux = {"CMUX_WORKSPACE_ID": "W", "CMUX_SURFACE_ID": "S"}
+        kitty = {"KITTY_LISTEN_ON": "unix:/tmp/k", "KITTY_WINDOW_ID": "2"}
+        for parents, env, want in [
+            (sh + [self.CMUX], cmux, [["/b/cmux", "select-workspace", "--workspace", "W"],
+                                      ["/b/cmux", "focus-panel", "--panel", "S", "--workspace", "W"]]),
+            (sh + ["tmux: server"], {"TMUX_PANE": "%3", **cmux},
              [["tmux", "select-window", "-t", "%3"], ["tmux", "select-pane", "-t", "%3"],
               ["tmux", "switch-client", "-t", "%3"]]),
-            ({"WEZTERM_PANE": "7"}, [["wezterm", "cli", "activate-pane", "--pane-id", "7"]]),
-            ({"KITTY_LISTEN_ON": "unix:/tmp/k", "KITTY_WINDOW_ID": "2"},
+            (["/bin/bash", "wezterm-gui"], {"WEZTERM_PANE": "7"},
+             [["wezterm", "cli", "activate-pane", "--pane-id", "7"]]),
+            (["/bin/bash", "kitty"], kitty,
              [["kitty", "@", "--to", "unix:/tmp/k", "focus-window", "--match", "id:2"]]),
-            ({"KITTY_WINDOW_ID": "2"}, []),  # remote control is off
-            ({}, []),
-        ]
-        for env, want in cases:
-            seen = []
+            (["/bin/bash", "kitty"], {"KITTY_WINDOW_ID": "2"}, []),  # remote control is off
+            (sh + ["/Applications/Ghostty.app/Contents/MacOS/ghostty"], {}, []),
+            ([], {}, []),
+        ]:
+            self.assertEqual(self.focus(parents, env), want, parents)
 
-            def run(argv, wait=4):
-                seen.append(argv)
-                raise OSError("one failing command must not stop the others")
-            with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(t, "run_quiet", run), \
-                    mock.patch.object(t.shutil, "which", lambda n: f"/b/{n}"):
-                t.focus_self()
-            self.assertEqual(seen, want, env)
+    def test_focus_self_asks_terminal_and_iterm_by_tty(self):
+        iterm = "/Users/x/Library/Application Support/iTerm2/iTermServer-3.5.10"
+        for parent, app in ((self.TERMINAL, "com.apple.Terminal"), (iterm, "com.googlecode.iterm2")):
+            (argv,) = self.focus(["-/bin/zsh", parent], {})
+            self.assertEqual((argv[0], argv[1], argv[-1]), ("osascript", "-e", "/dev/ttys042"))
+            self.assertIn(f'application id "{app}"', argv[2])
+            self.assertNotIn("System Events", argv[2])  # that one needs a permission
+        self.assertEqual(self.focus(["bash", "terminal"], {}, "linux"), [])
+
+    def test_focus_self_ignores_variables_of_another_terminal(self):
+        """An app started with `open` from a cmux or tmux shell inherits that shell's variables."""
+        leaked = {"CMUX_WORKSPACE_ID": "W", "TMUX": "/tmp/x,1,0", "TMUX_PANE": "%3", "WEZTERM_PANE": "7"}
+        self.assertEqual([c[0] for c in self.focus(["-/bin/zsh", self.TERMINAL], leaked)], ["osascript"])
+
+    def test_focus_self_without_a_tty(self):
+        with mock.patch.object(t, "ancestors", lambda pid: [(9, self.TERMINAL)]), \
+                mock.patch.object(t.sys, "platform", "darwin"), \
+                mock.patch.object(t.os, "ttyname", side_effect=OSError), \
+                mock.patch.object(t, "run_quiet", side_effect=AssertionError("must not run")):
+            t.focus_self()
+
+    def test_raise_owner_picks_the_exact_copy_of_the_app(self):
+        """`open -a` picks any running copy, and /session starts Ghostty and others as new copies."""
+        app = "/Applications/Visual Studio Code.app/Contents/"
+        tree = {10: "9 /bin/zsh", 9: f"8 {app}Frameworks/Code Helper.app/Contents/MacOS/Code Helper",
+                8: f"1 {app}MacOS/Electron"}
+        for worked, opened in ((True, []), (False, [["open", "-a", "/Applications/Visual Studio Code.app"]])):
+            pids, seen = [], []
+            with mock.patch.object(t, "ps_line", self.fake_ps(tree)), mock.patch.object(t.sys, "platform", "darwin"), \
+                    mock.patch.object(t, "activate_pid", lambda pid: pids.append(pid) or worked), \
+                    mock.patch.object(t, "run_quiet", lambda argv, wait=4: seen.append(argv)), \
+                    mock.patch.dict(os.environ, {"SSH_CONNECTION": ""}):
+                self.assertEqual(t.raise_owner(10), "Visual Studio Code")
+            self.assertEqual((pids, seen), ([8], opened))  # 8 is the app, 9 only its helper
 
     def test_ps_line_is_not_cut_at_the_terminal_width(self):
         """Linux ps cuts its output at $COLUMNS unless told -ww."""
@@ -868,6 +916,7 @@ class SingleDashboard(unittest.TestCase):
         env = {k: v for k, v in os.environ.items() if k != "SSH_CONNECTION"}
         with mock.patch.object(t, "ps_line", self.fake_ps(self.TREE)), mock.patch.object(t.sys, "platform", "darwin"), \
                 mock.patch.object(t, "run_quiet", lambda argv, wait=4: seen.append(argv)), \
+                mock.patch.object(t, "activate_pid", lambda pid: False), \
                 mock.patch.dict(os.environ, env, clear=True):
             self.assertEqual(t.raise_owner(10), "My Term")
         self.assertEqual(seen, [["open", "-a", "/Applications/My Term.app"]])

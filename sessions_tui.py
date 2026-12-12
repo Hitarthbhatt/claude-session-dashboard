@@ -599,31 +599,96 @@ def mac_bundle(command):
     return command[:i + 4]
 
 
+# Select the tab that runs on the given tty. The dashboard runs these inside the very app they
+# talk to, so macOS does not ask for a permission.
+TAB_SCRIPTS = {
+    "terminal": """on run argv
+tell application id "com.apple.Terminal"
+repeat with w in windows
+repeat with t in tabs of w
+if tty of t is item 1 of argv then
+set selected of t to true
+set index of w to 1
+activate
+return
+end if
+end repeat
+end repeat
+end tell
+end run""",
+    "iterm": """on run argv
+tell application id "com.googlecode.iterm2"
+repeat with w in windows
+repeat with t in tabs of w
+repeat with s in sessions of t
+if tty of s is item 1 of argv then
+select w
+select t
+select s
+activate
+return
+end if
+end repeat
+end repeat
+end repeat
+end tell
+end run""",
+}
+
+
+def own_terminal():
+    """The terminal this process runs in, by its parent processes: "tmux", "cmux", "wezterm", "kitty",
+    "terminal", "iterm" or None. Not by variables: an app started from a shell inherits them."""
+    for _, cmd in ancestors(os.getpid()):
+        name = os.path.basename(mac_bundle(cmd) or cmd).lower()
+        for known in ("tmux", "cmux", "wezterm", "kitty", "terminal", "iterm"):  # iTerm: iTermServer-3.x
+            if name.startswith(known):
+                return known
+    return None
+
+
 def focus_self():
     """Make this dashboard's own tab the selected one. Raising the app does not do that, and only
     the dashboard knows which tab it is in. Terminals with no command for it keep just the bell."""
     env = os.environ
-    pane = env.get("TMUX_PANE")
+    term = own_terminal()
+    pane, wez, kitty = env.get("TMUX_PANE"), env.get("WEZTERM_PANE"), env.get("KITTY_LISTEN_ON")
     space, surface = env.get("CMUX_WORKSPACE_ID"), env.get("CMUX_SURFACE_ID")
-    if env.get("TMUX") and pane:  # first: inside tmux the outer terminal's variables can be stale
+    cmds = []
+    if term == "tmux" and pane:
         cmds = [["tmux", "select-window", "-t", pane], ["tmux", "select-pane", "-t", pane],
                 ["tmux", "switch-client", "-t", pane]]
-    elif space and cmux_bin():
+    elif term == "cmux" and space and cmux_bin():
         cmds = [[cmux_bin(), "select-workspace", "--workspace", space]]
         if surface:
             cmds.append([cmux_bin(), "focus-panel", "--panel", surface, "--workspace", space])
-    elif env.get("WEZTERM_PANE"):
-        cmds = [["wezterm", "cli", "activate-pane", "--pane-id", env["WEZTERM_PANE"]]]
-    elif env.get("KITTY_LISTEN_ON") and env.get("KITTY_WINDOW_ID"):  # only set if remote control is on
-        cmds = [["kitty", "@", "--to", env["KITTY_LISTEN_ON"], "focus-window",
-                 "--match", "id:" + env["KITTY_WINDOW_ID"]]]
-    else:
-        cmds = []
+    elif term == "wezterm" and wez:
+        cmds = [["wezterm", "cli", "activate-pane", "--pane-id", wez]]
+    elif term == "kitty" and kitty and env.get("KITTY_WINDOW_ID"):  # only set if remote control is on
+        cmds = [["kitty", "@", "--to", kitty, "focus-window", "--match", "id:" + env["KITTY_WINDOW_ID"]]]
+    elif term in TAB_SCRIPTS and sys.platform == "darwin":
+        try:
+            cmds = [["osascript", "-e", TAB_SCRIPTS[term], os.ttyname(1)]]
+        except OSError:
+            pass
     for argv in cmds:
         try:
             run_quiet(argv)
         except Exception:
             pass
+
+
+def activate_pid(pid):
+    """Bring this exact process to the front on macOS (no permission needed). True if it worked."""
+    js = ("function run(a) { ObjC.import('AppKit');"
+          " const p = $.NSRunningApplication.runningApplicationWithProcessIdentifier(Number(a[0]));"
+          " return p.isNil() ? false : p.activateWithOptions(2); }")  # 2: even if another app is active
+    try:
+        r = subprocess.run(["osascript", "-l", "JavaScript", "-e", js, str(pid)], capture_output=True, timeout=4,
+                           stdin=subprocess.DEVNULL)
+        return r.stdout.strip() == b"true"
+    except Exception:
+        return False
 
 
 def raise_owner(pid):
@@ -633,12 +698,14 @@ def raise_owner(pid):
     try:
         chain = ancestors(pid)
         if sys.platform == "darwin":
-            for _, cmd in chain:
-                bundle = mac_bundle(cmd)
-                if bundle:
-                    run_quiet(["open", "-a", bundle])
-                    return os.path.basename(bundle)[:-4]
-            return None
+            bundle = next((b for b in (mac_bundle(cmd) for _, cmd in chain) if b), None)
+            if not bundle:
+                return None
+            # The app itself is the topmost process from that bundle; the ones below are its helpers.
+            # `open -a` is only the fallback: with two copies running it may pick the wrong one.
+            if not activate_pid([p for p, cmd in chain if mac_bundle(cmd) == bundle][-1]):
+                run_quiet(["open", "-a", bundle])
+            return os.path.basename(bundle)[:-4]
         if shutil.which("xdotool") and os.environ.get("DISPLAY") and os.environ.get("XDG_SESSION_TYPE") != "wayland":
             for p, cmd in chain:
                 r = subprocess.run(["xdotool", "search", "--onlyvisible", "--pid", str(p)], capture_output=True,
