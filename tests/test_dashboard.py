@@ -1,4 +1,5 @@
 """Run with: python3 -m unittest discover tests   (never touches your real sessions)"""
+import io
 import json
 import os
 import pty
@@ -15,6 +16,9 @@ from unittest import mock
 
 TMP = tempfile.mkdtemp()
 os.environ["CLAUDE_CONFIG_DIR"] = TMP
+for _k in ("TMUX", "TMUX_PANE", "CMUX_WORKSPACE_ID", "CMUX_SURFACE_ID", "WEZTERM_PANE", "KITTY_LISTEN_ON",
+           "TERM_PROGRAM"):
+    os.environ.pop(_k, None)  # a pinged dashboard switches to its tab: never move the real terminal
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 import sessions_tui as t  # noqa: E402
@@ -257,21 +261,36 @@ class Terminals(unittest.TestCase):
                 raise FileNotFoundError("cmux")
         with mock.patch.object(t, "available_terminals", return_value=["cmux", "terminal"]), \
                 mock.patch.object(t, "open_in", fake):
-            self.assertEqual(t.open_new_terminal("x", TMP, "t"), "terminal")
+            self.assertEqual(t.open_new_terminal("x", TMP), "terminal")
         self.assertEqual(tried, ["cmux", "terminal"])
+
+    def test_cmux_tab_name_is_not_fixed(self):
+        """A fixed name would stay "Claude Sessions" after a chat took over the tab."""
+        seen = []
+        with mock.patch.object(t, "run_quiet", lambda argv, wait=4: seen.append(argv)), \
+                mock.patch.object(t, "cmux_bin", lambda: "cmux"):
+            t.open_in("cmux", "cmd", "/a")
+        self.assertNotIn("--name", seen[0])
+
+    def test_here_is_no_longer_a_terminal(self):
+        """Old docs offered SESSIONS_TERMINAL=here; /session must still open a window."""
+        with mock.patch.dict(os.environ, {"SESSIONS_TERMINAL": ""}):
+            usual = t.available_terminals()
+        with mock.patch.dict(os.environ, {"SESSIONS_TERMINAL": "here"}):
+            self.assertEqual(t.available_terminals(), usual)
+            self.assertIn("not a known terminal", t.bad_terminal_setting())
 
     def test_no_cmux_binary(self):
         with mock.patch.dict(os.environ, {"CMUX_WORKSPACE_ID": "x", "CMUX_BUNDLED_CLI_PATH": "/nope"}), \
                 mock.patch.object(t.shutil, "which", return_value=None):
             self.assertNotIn("cmux", t.available_terminals())
 
-    def test_tmux_names_cannot_run_commands(self):
+    def test_tmux_folders_cannot_run_commands(self):
         seen = []
         with mock.patch.object(t, "run_quiet", lambda argv, wait=4: seen.append(argv)), \
                 mock.patch.object(t, "write_launcher", return_value="/x/s"):
-            t.open_in("tmux", "cmd", "/a/#(touch x)", "t #(touch y)")
-        self.assertEqual(seen[0][3], "t ##(touch y)")
-        self.assertEqual(seen[0][5], "/a/##(touch x)")
+            t.open_in("tmux", "cmd", "/a/#(touch x)")
+        self.assertEqual(seen, [["tmux", "new-window", "-c", "/a/##(touch x)", "/x/s"]])
 
     def test_csh_launcher_uses_only_c(self):
         with mock.patch.dict(os.environ, {"SHELL": "/bin/sh"}), mock.patch.object(t.shutil, "which", return_value="/bin/tcsh"):
@@ -299,7 +318,7 @@ class Terminals(unittest.TestCase):
 
 
 class Screen(unittest.TestCase):
-    def drive(self, keys, env=None):
+    def drive(self, keys, env=None, pause=0.4):
         pid, fd = pty.fork()
         if pid == 0:
             os.environ.update({"TERM": "xterm-256color", "SESSIONS_THEME": "dark", "LINES": "30",
@@ -327,7 +346,7 @@ class Screen(unittest.TestCase):
                     os.write(fd, k)
             except OSError:
                 break
-            pump(0.4)
+            pump(pause)
         for _ in range(50):
             done, status = os.waitpid(pid, os.WNOHANG)
             if done:
@@ -336,6 +355,87 @@ class Screen(unittest.TestCase):
         os.kill(pid, signal.SIGKILL)
         os.waitpid(pid, 0)
         self.fail("dashboard did not exit")
+
+    def test_ping_marks_tab_and_keeps_running(self):
+        make_session()
+        d, _ = self.stand_ins()
+        status, out = self.drive([signal.SIGUSR1, b"\x1b"], {"PATH": f"{d}:{os.environ['PATH']}"})
+        self.assertEqual(status, 0, out[-2000:])  # not killed by the signal
+        self.assertIn(t.PING, out)
+        self.assertIn(b"dashboard is already open here", out)
+
+    def test_ping_note_shows_when_idle(self):
+        make_session()
+        d, _ = self.stand_ins()
+        status, out = self.drive([lambda: time.sleep(5), signal.SIGUSR1, b"\x1b"],
+                                 {"PATH": f"{d}:{os.environ['PATH']}"})
+        self.assertEqual(status, 0, out[-2000:])
+        self.assertIn(b"dashboard is already open here", out)
+
+    def test_ctrl_z_lets_go_of_the_lock(self):
+        """A real Ctrl+Z, under bash job control."""
+        make_session()
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.environ.update({"TERM": "xterm-256color", "SESSIONS_THEME": "dark", "PS1": "$ "})
+            os.execv("/bin/bash", ["bash", "--norc", "--noprofile", "-i"])
+
+        out = [b""]
+
+        def until(cond, sec=5):
+            end = time.time() + sec
+            while time.time() < end:
+                if select.select([fd], [], [], 0.05)[0]:
+                    try:
+                        out[0] += os.read(fd, 65536)
+                    except OSError:
+                        return False
+                if cond():
+                    return True
+            return False
+        try:
+            os.write(fd, f"{sys.executable} {ROOT / 'sessions_tui.py'}\n".encode())
+            self.assertTrue(until(lambda: b"hello world" in out[0]), "dashboard did not draw")
+            seen = [0, time.time()]  # bytes so far, and since when
+
+            def quiet():
+                if len(out[0]) != seen[0]:
+                    seen[:] = [len(out[0]), time.time()]
+                return time.time() - seen[1] > 0.4
+            self.assertTrue(until(quiet), "still drawing")  # curses ignores Ctrl+Z while it draws
+            self.assertIsNotNone(t.lock_holder())
+            os.write(fd, b"\x1a")
+            self.assertTrue(until(lambda: t.lock_holder() is None), "stopped dashboard kept the lock")
+            os.write(fd, b"fg\n")
+            self.assertTrue(until(lambda: t.lock_holder() is not None), "lock not taken back after fg")
+            os.write(fd, b"\x1b")
+            self.assertTrue(until(lambda: t.lock_holder() is None), "dashboard did not exit")
+        finally:
+            os.write(fd, b"exit\n")
+            if not until(lambda: os.waitpid(pid, os.WNOHANG)[0] != 0, 3):
+                os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
+            os.close(fd)
+
+    def stand_ins(self):
+        """A folder of fake programs that only log how they were called, and a reader of that log."""
+        d = Path(tempfile.mkdtemp(dir=TMP))
+        for name in ("claude", "tmux", "cmux", "open", "osascript", "xterm"):
+            (d / name).write_text(f'#!/bin/sh\necho "{name} $* in $(pwd -P)" >> "{d}/log"\n')
+            (d / name).chmod(0o755)
+        return d, lambda: (d / "log").read_text().splitlines() if (d / "log").exists() else []
+
+    def test_chats_open_in_the_dashboards_own_tab(self):
+        """Opening a chat never makes a new window, so no dashboard is left behind."""
+        make_session()
+        here = os.path.realpath(TMP)
+        for key, args in ((b"\r", f"--resume {SID}"), (b"o", f"--resume {SID}"),
+                          (b"f", f"--resume {SID} --fork-session"), (b"n", "")):
+            d, log = self.stand_ins()
+            status, out = self.drive([key], {"PATH": f"{d}:{os.environ['PATH']}", "TMUX": "x",
+                                             "CMUX_WORKSPACE_ID": "x", "SESSIONS_TERMINAL": "tmux"})
+            self.assertEqual(status, 0, out[-2000:])
+            self.assertEqual(log(), [f"claude {args} in {here}"], key)
 
     def test_rename_with_arrow_keys(self):
         make_session()
@@ -406,16 +506,32 @@ class Screen(unittest.TestCase):
         self.assertIn(b"Can't use this terminal", out)
         self.assertTrue(f.exists())
 
-    def test_held_enter_opens_one_window(self):
+    def test_second_enter_does_not_reach_the_chat(self):
         make_session()
-        bindir = Path(tempfile.mkdtemp(dir=TMP))
-        log = bindir / "log"
-        for name in ("claude", "tmux"):
-            (bindir / name).write_text(f'#!/bin/sh\necho {name} >> "{log}"\n')
-            (bindir / name).chmod(0o755)
+        d, log = self.stand_ins()
+        (d / "claude").write_text(f'#!/bin/bash\nread -t 1 && echo "got a key" >> "{d}/log"\necho done >> "{d}/log"\n')
+        self.drive([b"\r", lambda: time.sleep(0.05), b"\r"], {"PATH": f"{d}:{os.environ['PATH']}"}, pause=0)
+        self.assertEqual(log(), ["done"])
+
+    def test_claude_that_cannot_run_gives_a_message(self):
+        make_session()
+        d, log = self.stand_ins()
+        (d / "claude").write_text("#!/no/such/interpreter\n")
+        status, out = self.drive([b"\r"], {"PATH": f"{d}:/usr/bin:/bin"})  # never the real claude
+        self.assertIn(b"Can't start claude", out)
+        self.assertNotIn(b"Traceback", out)
+
+    def test_dashboard_names_its_own_tab(self):
+        make_session()
+        status, out = self.drive([b"q"])
+        self.assertIn(b"\x1b]2;Claude Sessions\x07", out)
+
+    def test_held_enter_opens_one_chat(self):
+        make_session()
+        d, log = self.stand_ins()
         self.drive([b"\r"] * 5 + [b"q"], {"TMUX": "x", "SESSIONS_TERMINAL": "tmux",
-                                          "PATH": f"{bindir}:{os.environ['PATH']}"})
-        self.assertEqual(log.read_text(), "tmux\n")
+                                          "PATH": f"{d}:{os.environ['PATH']}"})
+        self.assertEqual([l.split()[0] for l in log()], ["claude"])
 
     def test_huge_bracketed_paste_is_swallowed_whole(self):
         f = make_session()
@@ -472,7 +588,7 @@ class Screen(unittest.TestCase):
         status, out = self.drive([b"/", b"zzz", b"\r", b"\x1b", b"\x1b"])
         self.assertEqual(status, 0)
 
-    def test_enter_without_any_terminal_resumes_here(self):
+    def test_enter_shows_claude_in_this_terminal(self):
         make_session()
         bindir = Path(TMP) / "bin"
         bindir.mkdir(exist_ok=True)
@@ -515,6 +631,13 @@ class Setup(unittest.TestCase):
         self.assertEqual(rc.read_text(), "export A=1\n")
         self.assertFalse((h / ".local/bin/claude-sessions").exists())
         self.assertFalse((h / ".claude/commands/session.md").exists())
+
+    def test_uninstall_removes_lock_and_folder(self):
+        h = self.home()
+        self.assertEqual(self.run_setup(h).returncode, 0)
+        (h / ".claude/session-dashboard/dashboard.lock").write_text("123")
+        self.assertEqual(self.run_setup(h, "--uninstall").returncode, 0)
+        self.assertFalse((h / ".claude/session-dashboard").exists())
 
     def test_damaged_markers_change_nothing(self):
         for bad in ("# >>> claude session dashboard >>>\nkeep me\n",
@@ -690,6 +813,269 @@ class Setup(unittest.TestCase):
         r = subprocess.run(["bash"], input=(ROOT / "setup.sh").read_text(), env=e, capture_output=True, text=True)
         self.assertNotEqual(r.returncode, 0)
         self.assertEqual([x for x in os.listdir(h.parent) if x.startswith("tmp")], [])
+
+
+class SingleDashboard(unittest.TestCase):
+    def setUp(self):
+        self.kids = []
+
+    def tearDown(self):
+        for p in self.kids:
+            if p.poll() is None:
+                p.kill()
+            p.wait()
+
+    def hold(self, code):
+        """A child process that runs code (with sessions_tui as t), prints ready and waits."""
+        src = f"import sys, time, fcntl, os; sys.path.insert(0, {str(ROOT)!r}); import sessions_tui as t\n{code}\n" \
+              "print('ready', flush=True); time.sleep(30)"
+        p = subprocess.Popen([sys.executable, "-c", src], env={**os.environ, "CLAUDE_CONFIG_DIR": TMP},
+                             stdout=subprocess.PIPE, stdin=subprocess.DEVNULL)
+        self.kids.append(p)
+        self.assertEqual(p.stdout.readline().strip(), b"ready")
+        return p
+
+    def test_free_lock_has_no_holder(self):
+        self.assertIsNone(t.lock_holder())
+
+    def test_holder_is_found_and_released_on_exit(self):
+        p = self.hold("t.take_lock()")
+        self.assertEqual(t.lock_holder(), p.pid)
+        p.kill()
+        p.wait()
+        self.assertIsNone(t.lock_holder())
+
+    def test_second_taker_keeps_holder_pid(self):
+        p = self.hold("t.take_lock()")
+        self.assertIsNone(t.take_lock())
+        self.assertEqual(t.LOCK.read_text().strip(), str(p.pid))
+
+    def test_holder_with_empty_file_is_none(self):
+        p = self.hold("t.APP.mkdir(parents=True, exist_ok=True); fd = os.open(t.LOCK, os.O_RDWR | os.O_CREAT); "
+                      "os.ftruncate(fd, 0); fcntl.flock(fd, fcntl.LOCK_EX)")
+        self.assertIsNone(t.lock_holder())
+        self.assertIsNone(p.poll())
+
+    TREE = {10: "9 /bin/zsh", 9: "8 /Applications/My Term.app/Contents/MacOS/My Term", 8: "1 /sbin/launchd"}
+
+    def fake_ps(self, table):
+        return lambda pid, fields: table.get(pid, "") if fields == "ppid=,comm=" else ""
+
+    def test_mac_bundle_outermost(self):
+        self.assertEqual(t.mac_bundle("/Applications/Visual Studio Code.app/Contents/Frameworks/"
+                                      "Code Helper (Plugin).app/Contents/MacOS/Code Helper (Plugin)"),
+                         "/Applications/Visual Studio Code.app")
+        self.assertIsNone(t.mac_bundle("/bin/zsh"))
+        self.assertIsNone(t.mac_bundle("/Applications/Xcode.app/Contents/Developer/Library/Frameworks/"
+                                       "Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python"))
+        self.assertIsNone(t.mac_bundle("/Applications/x.apple/y"))
+        # a helper app shipped inside a framework (Homebrew Python) is not the app the user sees
+        self.assertIsNone(t.mac_bundle("/opt/homebrew/Cellar/python@3.13/3.13.1/Frameworks/Python.framework/"
+                                       "Versions/3.13/Resources/Python.app/Contents/MacOS/Python"))
+
+    def test_ancestors_keep_spaces_and_stop(self):
+        with mock.patch.object(t, "ps_line", self.fake_ps(self.TREE)):
+            self.assertEqual(t.ancestors(10), [(9, "/Applications/My Term.app/Contents/MacOS/My Term"),
+                                               (8, "/sbin/launchd")])
+        with mock.patch.object(t, "ps_line", self.fake_ps({5: "5 x"})):
+            self.assertLessEqual(len(t.ancestors(5)), 20)
+
+    def focus(self, parents, env, platform="darwin"):
+        """The commands focus_self() runs when the dashboard's parent processes are `parents`."""
+        seen = []
+
+        def run(argv, wait=4):
+            seen.append(argv)
+            raise OSError("one failing command must not stop the others")
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(t, "run_quiet", run), \
+                mock.patch.object(t, "ancestors", lambda pid: list(enumerate(parents, 100))), \
+                mock.patch.object(t.sys, "platform", platform), \
+                mock.patch.object(t.os, "ttyname", lambda fd: "/dev/ttys042"), \
+                mock.patch.object(t.shutil, "which", lambda n: f"/b/{n}"):
+            t.focus_self()
+        return seen
+
+    CMUX = "/Applications/cmux.app/Contents/MacOS/cmux"
+    TERMINAL = "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal"
+
+    def test_focus_self_switches_to_its_own_tab(self):
+        sh = ["-/bin/zsh", "/usr/bin/login"]
+        cmux = {"CMUX_WORKSPACE_ID": "W", "CMUX_SURFACE_ID": "S"}
+        kitty = {"KITTY_LISTEN_ON": "unix:/tmp/k", "KITTY_WINDOW_ID": "2"}
+        for parents, env, want in [
+            (sh + [self.CMUX], cmux, [["/b/cmux", "select-workspace", "--workspace", "W"],
+                                      ["/b/cmux", "focus-panel", "--panel", "S", "--workspace", "W"]]),
+            (sh + ["tmux: server"], {"TMUX_PANE": "%3", **cmux},
+             [["tmux", "select-window", "-t", "%3"], ["tmux", "select-pane", "-t", "%3"],
+              ["tmux", "switch-client", "-t", "%3"]]),
+            (["/bin/bash", "wezterm-gui"], {"WEZTERM_PANE": "7"},
+             [["wezterm", "cli", "activate-pane", "--pane-id", "7"]]),
+            (["/bin/bash", "kitty"], kitty,
+             [["kitty", "@", "--to", "unix:/tmp/k", "focus-window", "--match", "id:2"]]),
+            (["/bin/bash", "kitty"], {"KITTY_WINDOW_ID": "2"}, []),  # remote control is off
+            (sh + ["/Applications/Ghostty.app/Contents/MacOS/ghostty"], {}, []),
+            ([], {}, []),
+        ]:
+            self.assertEqual(self.focus(parents, env), want, parents)
+
+    def test_focus_self_asks_terminal_and_iterm_by_tty(self):
+        iterm = "/Users/x/Library/Application Support/iTerm2/iTermServer-3.5.10"
+        for parent, app in ((self.TERMINAL, "com.apple.Terminal"), (iterm, "com.googlecode.iterm2")):
+            (argv,) = self.focus(["-/bin/zsh", parent], {})
+            self.assertEqual((argv[0], argv[1], argv[-1]), ("osascript", "-e", "/dev/ttys042"))
+            self.assertIn(f'application id "{app}"', argv[2])
+            self.assertNotIn("System Events", argv[2])  # that one needs a permission
+        self.assertEqual(self.focus(["bash", "terminal"], {}, "linux"), [])
+
+    def test_focus_self_ignores_variables_of_another_terminal(self):
+        """An app started with `open` from a cmux or tmux shell inherits that shell's variables."""
+        leaked = {"CMUX_WORKSPACE_ID": "W", "TMUX": "/tmp/x,1,0", "TMUX_PANE": "%3", "WEZTERM_PANE": "7"}
+        self.assertEqual([c[0] for c in self.focus(["-/bin/zsh", self.TERMINAL], leaked)], ["osascript"])
+
+    def test_terminal_window_comes_back_from_the_dock(self):
+        self.assertIn("set miniaturized of w to false", t.TAB_SCRIPTS["terminal"])
+
+    def test_focus_self_stops_at_the_nearest_app(self):
+        """Started from a tmux, cmux or kitty shell, but running in an app we have no command for."""
+        env = {"TMUX_PANE": "%3", "CMUX_WORKSPACE_ID": "W", "KITTY_LISTEN_ON": "unix:/tmp/k", "KITTY_WINDOW_ID": "2"}
+        for app in ("/Applications/Alacritty.app/Contents/MacOS/alacritty", "alacritty", "gnome-terminal-",
+                    "/Applications/Visual Studio Code.app/Contents/MacOS/Electron"):
+            for outer in ("tmux: server", self.CMUX, "kitty"):
+                self.assertEqual(self.focus(["-/bin/zsh", app, "/bin/bash", outer], env), [], (app, outer))
+
+    def test_focus_self_without_a_tty(self):
+        with mock.patch.object(t, "ancestors", lambda pid: [(9, self.TERMINAL)]), \
+                mock.patch.object(t.sys, "platform", "darwin"), \
+                mock.patch.object(t.os, "ttyname", side_effect=OSError), \
+                mock.patch.object(t, "run_quiet", side_effect=AssertionError("must not run")):
+            t.focus_self()
+
+    def test_raise_owner_picks_the_exact_copy_of_the_app(self):
+        """`open -a` picks any running copy, and /session starts Ghostty and others as new copies."""
+        app = "/Applications/Visual Studio Code.app/Contents/"
+        tree = {10: "9 /bin/zsh", 9: f"8 {app}Frameworks/Code Helper.app/Contents/MacOS/Code Helper",
+                8: f"1 {app}MacOS/Electron"}
+        for worked, opened in ((True, []), (False, [["open", "-a", "/Applications/Visual Studio Code.app"]])):
+            pids, seen = [], []
+            with mock.patch.object(t, "ps_line", self.fake_ps(tree)), mock.patch.object(t.sys, "platform", "darwin"), \
+                    mock.patch.object(t, "activate_pid", lambda pid: pids.append(pid) or worked), \
+                    mock.patch.object(t, "run_quiet", lambda argv, wait=4: seen.append(argv)), \
+                    mock.patch.dict(os.environ, {"SSH_CONNECTION": ""}):
+                self.assertEqual(t.raise_owner(10), "Visual Studio Code")
+            self.assertEqual((pids, seen), ([8], opened))  # 8 is the app, 9 only its helper
+
+    def test_ps_line_is_not_cut_at_the_terminal_width(self):
+        """Linux ps cuts its output at $COLUMNS unless told -ww."""
+        d = Path(tempfile.mkdtemp(dir=TMP))
+        (d / "ps").write_text('#!/bin/sh\nline="/a/long/path/to/python /another/long/path/sessions_tui.py"\n'
+                              'case " $* " in *" -ww "*) echo "$line";; *) echo "$line" | cut -c1-"$COLUMNS";; esac\n')
+        (d / "ps").chmod(0o755)
+        with mock.patch.dict(os.environ, {"PATH": f"{d}:{os.environ['PATH']}", "COLUMNS": "40"}):
+            self.assertTrue(t.is_dashboard(4242))
+
+    def test_is_stopped(self):
+        for stat, want in (("T", True), ("T+", True), ("S+", False), ("", False)):
+            with mock.patch.object(t, "ps_line", lambda pid, fields: stat):
+                self.assertEqual(t.is_stopped(1234), want, stat)
+
+    def test_raise_owner_mac(self):
+        seen = []
+        env = {k: v for k, v in os.environ.items() if k != "SSH_CONNECTION"}
+        with mock.patch.object(t, "ps_line", self.fake_ps(self.TREE)), mock.patch.object(t.sys, "platform", "darwin"), \
+                mock.patch.object(t, "run_quiet", lambda argv, wait=4: seen.append(argv)), \
+                mock.patch.object(t, "activate_pid", lambda pid: False), \
+                mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(t.raise_owner(10), "My Term")
+        self.assertEqual(seen, [["open", "-a", "/Applications/My Term.app"]])
+
+    def test_raise_owner_skips_over_ssh_and_without_app(self):
+        seen = []
+        with mock.patch.object(t, "ps_line", self.fake_ps(self.TREE)), mock.patch.object(t.sys, "platform", "darwin"), \
+                mock.patch.object(t, "run_quiet", lambda argv, wait=4: seen.append(argv)):
+            with mock.patch.dict(os.environ, {"SSH_CONNECTION": "1.2.3.4 5 6.7.8.9 22"}):
+                self.assertIsNone(t.raise_owner(10))
+            with mock.patch.dict(os.environ, {"SSH_CONNECTION": ""}):
+                with mock.patch.object(t, "ps_line", self.fake_ps({10: "9 /bin/zsh", 9: "1 /sbin/launchd"})):
+                    self.assertIsNone(t.raise_owner(10))
+        self.assertEqual(seen, [])
+
+    def launch(self, holder=4242, stopped=False, app=None, kill=None):
+        kills, opened = [], []
+
+        def fake_kill(pid, sig):
+            kills.append((pid, sig))
+            if kill:
+                raise kill
+        with mock.patch.object(t, "lock_holder", return_value=holder), \
+                mock.patch.object(t, "is_stopped", return_value=stopped), \
+                mock.patch.object(t, "is_dashboard", return_value=True), \
+                mock.patch.object(t, "raise_owner", return_value=app), \
+                mock.patch.object(t.os, "kill", fake_kill), \
+                mock.patch.object(t, "open_new_terminal", lambda *a: opened.append(a) or "terminal"), \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            t.launch()
+        return out.getvalue(), kills, opened
+
+    def test_launch_never_signals_other_programs(self):
+        other = subprocess.Popen(["sleep", "30"])
+        self.kids.append(other)
+        for pid in (other.pid, 99999999999999999999):
+            with mock.patch.object(t, "lock_holder", return_value=pid), \
+                    mock.patch.object(t, "raise_owner", return_value=None), \
+                    mock.patch.object(t, "open_new_terminal", return_value="terminal"), \
+                    mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                t.launch()
+            self.assertNotIn("already open", out.getvalue(), pid)
+        time.sleep(0.2)
+        self.assertIsNone(other.poll())
+
+    def test_launch_goes_to_open_dashboard(self):
+        out, kills, opened = self.launch(app="cmux")
+        self.assertEqual(out.strip(), "Session dashboard is already open in cmux. Brought it to the front.")
+        self.assertEqual(kills, [(4242, signal.SIGUSR1)])
+        self.assertEqual(opened, [])
+
+    def test_chat_starts_only_after_the_lock_is_free(self):
+        """A ping sent by a /session that saw the lock must still find the dashboard, not the chat."""
+        seen = []
+        with mock.patch.object(t, "LOCK_FD", t.take_lock()), \
+                mock.patch.object(t.signal, "signal"), mock.patch.object(t.os, "chdir"), \
+                mock.patch.object(t, "out_line"), mock.patch("termios.tcflush", lambda *a: seen.append("flush")), \
+                mock.patch.object(t.time, "sleep", lambda s: seen.append(("wait", s >= 0.1, t.lock_holder()))), \
+                mock.patch.object(t.os, "execvp", lambda *a: seen.append("chat")):
+            self.assertIsNotNone(t.lock_holder())
+            t.become(TMP, ["claude"])
+        self.assertEqual(seen, [("wait", True, None), "flush", "chat"])
+
+    def test_launch_checks_again_right_before_the_ping(self):
+        with mock.patch.object(t, "lock_holder", side_effect=[4242, None]), \
+                mock.patch.object(t, "is_dashboard", return_value=True), \
+                mock.patch.object(t, "is_stopped", return_value=False), \
+                mock.patch.object(t.os, "kill", side_effect=AssertionError("it is a chat by now")):
+            self.assertIsNone(t.focus_existing())
+
+    def test_launch_marks_tab_when_no_app(self):
+        out, kills, opened = self.launch(app=None)
+        self.assertEqual(out.strip(), "Session dashboard is already open. Its tab is marked.")
+        self.assertEqual(opened, [])
+
+    def test_launch_opens_new_when_none_or_stopped_or_gone(self):
+        for kw in ({"holder": None}, {"stopped": True}, {"kill": ProcessLookupError()}):
+            out, kills, opened = self.launch(**kw)
+            self.assertEqual(len(opened), 1, kw)
+            self.assertNotIn("already open", out, kw)
+
+    def test_launch_warns_about_an_unknown_terminal_setting(self):
+        with mock.patch.dict(os.environ, {"SESSIONS_TERMINAL": "nonsense"}):
+            out, kills, opened = self.launch(holder=None)
+        self.assertIn("'nonsense' is not a known terminal", out)
+        self.assertIn("Session dashboard opened in Terminal.", out)
+
+    def test_unwritable_folder(self):
+        bad = Path("/dev/null/x")
+        with mock.patch.object(t, "APP", bad), mock.patch.object(t, "LOCK", bad / "dashboard.lock"):
+            self.assertIsNone(t.take_lock())
+            self.assertIsNone(t.lock_holder())
 
 
 if __name__ == "__main__":

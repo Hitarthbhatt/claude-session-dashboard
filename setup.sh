@@ -136,7 +136,7 @@ EOF2
     APP_DIR="$dir/session-dashboard"
     COMMAND_FILE="$dir/commands/session.md"
     if grep -qF "$MARK" "$COMMAND_FILE" 2>/dev/null; then rm -f "$COMMAND_FILE"; say "Removed /session"; fi
-    rm -f "${APP_DIR:?}/sessions_tui.py" "${APP_DIR:?}/cache.json" "${APP_DIR:?}/state.json"
+    rm -f "${APP_DIR:?}/sessions_tui.py" "${APP_DIR:?}/cache.json" "${APP_DIR:?}/state.json" "${APP_DIR:?}/dashboard.lock"
     rm -f "${APP_DIR:?}"/cache.json.*.tmp "${APP_DIR:?}"/state.json.*.tmp
     rm -rf "${APP_DIR:?}/__pycache__"
     rmdir "$APP_DIR" 2>/dev/null || true

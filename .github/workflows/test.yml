@@ -19,6 +19,7 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python3 -m unittest discover tests
+      - run: python3 evals/single_dashboard.py
       - name: Install, run, uninstall
         run: |
           ./setup.sh
