@@ -377,6 +377,13 @@ class Screen(unittest.TestCase):
         try:
             os.write(fd, f"{sys.executable} {ROOT / 'sessions_tui.py'}\n".encode())
             self.assertTrue(until(lambda: b"hello world" in out[0]), "dashboard did not draw")
+            seen = [0, time.time()]  # bytes so far, and since when
+
+            def quiet():
+                if len(out[0]) != seen[0]:
+                    seen[:] = [len(out[0]), time.time()]
+                return time.time() - seen[1] > 0.4
+            self.assertTrue(until(quiet), "still drawing")  # curses ignores Ctrl+Z while it draws
             self.assertIsNotNone(t.lock_holder())
             os.write(fd, b"\x1a")
             self.assertTrue(until(lambda: t.lock_holder() is None), "stopped dashboard kept the lock")
