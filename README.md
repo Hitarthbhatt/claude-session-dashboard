@@ -99,7 +99,7 @@ Run it again to update (your pins are kept). It checks everything before changin
 
 ## Good to know
 
-- Only one `/session` dashboard opens at a time. `/session` brings the open one to the front and marks its tab; inside tmux or over SSH it only marks the tab.
+- Only one `/session` dashboard opens at a time. `/session` brings the open one to the front. In cmux, tmux, WezTerm and kitty (with remote control on) it also switches to the dashboard's tab; in other terminals it marks the tab with a bell and a notification.
 - **Deleting is permanent.** It removes the session's file and its own folder, never your project memory. Pasting text into the dashboard never confirms a delete.
 - Claude Code stores sessions in an undocumented format, so a future release could break parts of this.
 - Claude Code also has a built-in `/session` for cloud sessions. In local sessions, this one is used.

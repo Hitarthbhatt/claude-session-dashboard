@@ -29,6 +29,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import time
 import unicodedata
 from datetime import datetime
@@ -557,8 +558,8 @@ def lock_holder():
 
 def ps_line(pid, fields):
     """`ps -o fields -p pid` without its header, or "" if that fails."""
-    try:
-        r = subprocess.run(["ps", "-o", fields, "-p", str(pid)], capture_output=True, timeout=2,
+    try:  # -ww: Linux ps cuts its output at $COLUMNS otherwise
+        r = subprocess.run(["ps", "-ww", "-o", fields, "-p", str(pid)], capture_output=True, timeout=2,
                            stdin=subprocess.DEVNULL)
         return r.stdout.decode("utf-8", "replace").strip()
     except Exception:
@@ -596,6 +597,33 @@ def mac_bundle(command):
     if i <= 0 or ".framework/" in command[:i]:
         return None
     return command[:i + 4]
+
+
+def focus_self():
+    """Make this dashboard's own tab the selected one. Raising the app does not do that, and only
+    the dashboard knows which tab it is in. Terminals with no command for it keep just the bell."""
+    env = os.environ
+    pane = env.get("TMUX_PANE")
+    space, surface = env.get("CMUX_WORKSPACE_ID"), env.get("CMUX_SURFACE_ID")
+    if env.get("TMUX") and pane:  # first: inside tmux the outer terminal's variables can be stale
+        cmds = [["tmux", "select-window", "-t", pane], ["tmux", "select-pane", "-t", pane],
+                ["tmux", "switch-client", "-t", pane]]
+    elif space and cmux_bin():
+        cmds = [[cmux_bin(), "select-workspace", "--workspace", space]]
+        if surface:
+            cmds.append([cmux_bin(), "focus-panel", "--panel", surface, "--workspace", space])
+    elif env.get("WEZTERM_PANE"):
+        cmds = [["wezterm", "cli", "activate-pane", "--pane-id", env["WEZTERM_PANE"]]]
+    elif env.get("KITTY_LISTEN_ON") and env.get("KITTY_WINDOW_ID"):  # only set if remote control is on
+        cmds = [["kitty", "@", "--to", env["KITTY_LISTEN_ON"], "focus-window",
+                 "--match", "id:" + env["KITTY_WINDOW_ID"]]]
+    else:
+        cmds = []
+    for argv in cmds:
+        try:
+            run_quiet(argv)
+        except Exception:
+            pass
 
 
 def raise_owner(pid):
@@ -1936,6 +1964,7 @@ def main():
         if holder.get("app"):
             holder["app"].note(" /session: the dashboard is already open here")
             holder["app"].pinged = True
+        threading.Thread(target=focus_self, daemon=True).start()  # not here: it would freeze the screen
 
     signal.signal(signal.SIGUSR1, on_ping)
     global LOCK_FD

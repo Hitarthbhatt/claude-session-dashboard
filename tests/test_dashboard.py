@@ -16,6 +16,8 @@ from unittest import mock
 
 TMP = tempfile.mkdtemp()
 os.environ["CLAUDE_CONFIG_DIR"] = TMP
+for _k in ("TMUX", "TMUX_PANE", "CMUX_WORKSPACE_ID", "CMUX_SURFACE_ID", "WEZTERM_PANE", "KITTY_LISTEN_ON"):
+    os.environ.pop(_k, None)  # a pinged dashboard switches to its tab: never move the real terminal
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 import sessions_tui as t  # noqa: E402
@@ -813,6 +815,41 @@ class SingleDashboard(unittest.TestCase):
                                                (8, "/sbin/launchd")])
         with mock.patch.object(t, "ps_line", self.fake_ps({5: "5 x"})):
             self.assertLessEqual(len(t.ancestors(5)), 20)
+
+    def test_focus_self_switches_to_its_own_tab(self):
+        cases = [
+            ({"CMUX_WORKSPACE_ID": "W", "CMUX_SURFACE_ID": "S"},
+             [["/b/cmux", "select-workspace", "--workspace", "W"],
+              ["/b/cmux", "focus-panel", "--panel", "S", "--workspace", "W"]]),
+            # inside tmux the outer terminal's variables can be stale, so only tmux is asked
+            ({"TMUX": "/tmp/x,1,0", "TMUX_PANE": "%3", "CMUX_WORKSPACE_ID": "W"},
+             [["tmux", "select-window", "-t", "%3"], ["tmux", "select-pane", "-t", "%3"],
+              ["tmux", "switch-client", "-t", "%3"]]),
+            ({"WEZTERM_PANE": "7"}, [["wezterm", "cli", "activate-pane", "--pane-id", "7"]]),
+            ({"KITTY_LISTEN_ON": "unix:/tmp/k", "KITTY_WINDOW_ID": "2"},
+             [["kitty", "@", "--to", "unix:/tmp/k", "focus-window", "--match", "id:2"]]),
+            ({"KITTY_WINDOW_ID": "2"}, []),  # remote control is off
+            ({}, []),
+        ]
+        for env, want in cases:
+            seen = []
+
+            def run(argv, wait=4):
+                seen.append(argv)
+                raise OSError("one failing command must not stop the others")
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(t, "run_quiet", run), \
+                    mock.patch.object(t.shutil, "which", lambda n: f"/b/{n}"):
+                t.focus_self()
+            self.assertEqual(seen, want, env)
+
+    def test_ps_line_is_not_cut_at_the_terminal_width(self):
+        """Linux ps cuts its output at $COLUMNS unless told -ww."""
+        d = Path(tempfile.mkdtemp(dir=TMP))
+        (d / "ps").write_text('#!/bin/sh\nline="/a/long/path/to/python /another/long/path/sessions_tui.py"\n'
+                              'case " $* " in *" -ww "*) echo "$line";; *) echo "$line" | cut -c1-"$COLUMNS";; esac\n')
+        (d / "ps").chmod(0o755)
+        with mock.patch.dict(os.environ, {"PATH": f"{d}:{os.environ['PATH']}", "COLUMNS": "40"}):
+            self.assertTrue(t.is_dashboard(4242))
 
     def test_is_stopped(self):
         for stat, want in (("T", True), ("T+", True), ("S+", False), ("", False)):

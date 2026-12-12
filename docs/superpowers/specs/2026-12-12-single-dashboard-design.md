@@ -10,7 +10,8 @@ The fix must work in any terminal app, not only cmux.
 ## Goals
 
 - `/session` finds an open dashboard and brings it forward instead of opening another.
-- Works the same in every terminal. The new code names no terminal app.
+- Works in every terminal. Finding the dashboard and raising its app name no terminal app;
+  switching to its tab does, because there is no generic way (see step 3b).
 - If anything fails, `/session` opens a new window, as it does today.
 
 ## Non-goals
@@ -50,6 +51,10 @@ The fix must work in any terminal app, not only cmux.
    Terminals that support these mark the exact tab or workspace, and clicking the
    notification jumps to it. Terminals that do not support them ignore them.
    OSC 777 is left out: terminals that support both (Ghostty, WezTerm) would show two notifications.
+   **3b. Switch tab (added 2026-12-12 after real use).** Raising an app does nothing when Claude and
+   the dashboard are two tabs of the same app. The dashboard knows its own tab from its environment,
+   so when pinged it runs its terminal's own command: tmux, cmux, WezTerm, kitty (remote control on).
+   Other terminals keep the bell and the notification.
 4. **Raise.** Walk up the dashboard's parent processes (`ps -o ppid=,comm=`).
    - macOS: the first ancestor whose path contains `.app/Contents/MacOS/` is the
      owning app. Run `open -a <that .app>`. No permission needed.

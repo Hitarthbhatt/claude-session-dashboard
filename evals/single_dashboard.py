@@ -75,7 +75,8 @@ class World:
     def new_windows(self):
         """Log lines that open a new window (a raise is `open -a <app>` with nothing to run)."""
         return [l for l in self.lines() if ".command" in l or " -na " in l
-                or l.split(" ", 1)[0] in ("xterm", "ghostty", "tmux", "cmux")]
+                or l.split(" ", 1)[0] in ("xterm", "ghostty")
+                or l.startswith(("tmux new-window", "cmux new-workspace"))]
 
     def launch(self, cmd=None):
         argv = cmd or [sys.executable, str(SCRIPT)]
@@ -95,9 +96,9 @@ class World:
 class Dash:
     """A real dashboard in a pseudo-terminal."""
 
-    def __init__(self, world, argv=None, config=True):
+    def __init__(self, world, argv=None, config=True, extra=None):
         argv = argv or [sys.executable, str(SCRIPT)]
-        env = world.env(config)
+        env = {**world.env(config), **(extra or {})}
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
             os.chdir(world.work)
@@ -329,8 +330,25 @@ def e10_installed(w):
     return "installed copy goes to the open one"
 
 
+def e11_other_tab(w):
+    """Both in one app: raising it changes nothing, so the dashboard must switch to its own tab."""
+    for extra, want in (({"CMUX_WORKSPACE_ID": "ws-1", "CMUX_SURFACE_ID": "sf-1"},
+                         "cmux select-workspace --workspace ws-1"),
+                        ({"TMUX": "/tmp/none,1,0", "TMUX_PANE": "%9"}, "tmux select-window -t %9")):
+        d = Dash(w, extra=extra)
+        check(d.ready(), "dashboard did not start")
+        w.clear_log()
+        goes_to_open(w, d, w.launch())
+        end = time.time() + 3
+        while time.time() < end and want not in w.lines():
+            time.sleep(0.05)
+        check(want in w.lines(), f"tab not switched: {w.lines()}")
+        closes_cleanly(d)
+    return "switched to its own cmux workspace / tmux window"
+
+
 SCENARIOS = [e1_no_dashboard, e2_one_dashboard, e3_killed, e4_stopped, e5_two_dashboards, e6_resume_here,
-             e7_startup_race, e8_unwritable, e9_foreign_holder, e10_installed]
+             e7_startup_race, e8_unwritable, e9_foreign_holder, e10_installed, e11_other_tab]
 
 
 def main():
