@@ -35,7 +35,7 @@ import unicodedata
 from datetime import datetime
 from pathlib import Path
 
-VERSION = "1.0.1"
+VERSION = "1.1.0"
 HOME = Path.home()
 CLAUDE_DIR = Path(os.path.abspath(Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude").expanduser()))
 PROJECTS = CLAUDE_DIR / "projects"

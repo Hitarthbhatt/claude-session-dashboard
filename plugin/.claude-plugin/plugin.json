@@ -1,6 +1,6 @@
 {
   "name": "session-dashboard",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "description": "/session opens the Claude session dashboard in a new terminal at once, even while Claude is working",
   "license": "MIT",
   "homepage": "https://github.com/Hitarthbhatt/claude-session-dashboard"
